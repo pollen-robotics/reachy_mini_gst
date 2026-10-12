@@ -4,9 +4,11 @@ Ground truth for the reachyfacetrack test. Uses reachy_mini's own Tracker,
 _AdaptiveCenterFilter, to_observation, look_at_image_pose and intrinsics,
 glued as the daemon runs them: the detector handles every 30 fps frame and
 leaves its latest observation, and each 50 Hz control tick (from 20 ms on)
-takes it as Backend.step_head_tracking / set_tracking_face do. The one
-substitution reachyfacetrack makes: the head pose for look-at is the last
-commanded aim (no FK yet).
+takes it as Backend.step_head_tracking / set_tracking_face do, projecting
+the face from the head pose at the frame's capture time (reachy_mini #1396).
+Frames reach the tracker LATENCY after capture, as on the robot. The one
+substitution reachyfacetrack makes: that pose is the commanded aim at capture,
+interpolated from a one second history of ticks (no FK yet).
 
 Run with reachy_mini's venv:
 
@@ -68,19 +70,35 @@ def faces_at(k: int) -> list[Face]:
 
 
 TICK_NS = 20_000_000
+LATENCY_NS = 60_000_000  # capture to tracker, about the robot's
+HISTORY_NS = 1_000_000_000
 LAST_FRAME = 140
 
 selector, center_filter = Tracker(), _AdaptiveCenterFilter()
 aim = np.eye(4)
 target = None
 last_seen_ns = None
-pending = None  # latest observation not yet taken by a tick
+pending = None  # (observation, capture time) not yet taken by a tick
+history = [(0, np.eye(4))]  # (tick time, aim sent), oldest first
+
+
+def aim_at(t_ns: int) -> np.ndarray:
+    """Commanded aim at t, interpolated between ticks (#1396's pose lookup)."""
+    after = next((i for i, (time, _) in enumerate(history) if time > t_ns), None)
+    if after == 0:
+        return history[0][1]
+    if after is None:
+        return history[-1][1]
+    (t0, a), (t1, b) = history[after - 1], history[after]
+    return linear_pose_interpolation(a, b, (t_ns - t0) / (t1 - t0))
+
+
 next_frame = 0
 show = {1, 2, 5, 25, 49, 55, 66, 75, 82, 88, 100, 180, 186, 200, 235}
 for j in range(1, 236):
     now_ns = j * TICK_NS
-    # Detector thread: every frame captured by now.
-    while next_frame <= LAST_FRAME and next_frame * FRAME_NS <= now_ns:
+    # Detector thread: every frame delivered by now.
+    while next_frame <= LAST_FRAME and next_frame * FRAME_NS + LATENCY_NS <= now_ns:
         k, next_frame = next_frame, next_frame + 1
         tracked = selector.select(faces_at(k), W, H)
         if tracked is None and not selector.has_target:
@@ -88,14 +106,15 @@ for j in range(1, 236):
         obs = to_observation(tracked, W, H, K, D, k * FRAME_NS / 1e9)
         if obs.center is not None:
             obs.center = center_filter.update(obs.center)
-        pending = obs
+        pending = (obs, k * FRAME_NS)
     # Control tick: step_head_tracking.
     if pending is not None:
-        obs, pending = pending, None
+        (obs, captured_ns), pending = pending, None
         if obs.center is not None:  # set_tracking_face
             u = (obs.center[0] + 1.0) * 0.5 * max(W - 1, 1)
             v = (obs.center[1] + 1.0) * 0.5 * max(H - 1, 1)
-            target = look_at_image_pose(u=u, v=v, K=K, D=D, T_world_head=aim, T_head_cam=T_HEAD_CAM)
+            head = aim_at(captured_ns)
+            target = look_at_image_pose(u=u, v=v, K=K, D=D, T_world_head=head, T_head_cam=T_HEAD_CAM)
             roll, pitch, yaw = R.from_matrix(target[:3, :3]).as_euler("xyz")
             target[:3, :3] = R.from_euler("xyz", [roll, pitch + TRIM, yaw]).as_matrix()
             last_seen_ns = now_ns
@@ -103,5 +122,8 @@ for j in range(1, 236):
         target = np.eye(4)
     if target is not None:
         aim = linear_pose_interpolation(aim, target, ALPHA)
+    history.append((now_ns, aim))
+    while len(history) > 2 and now_ns - history[1][0] > HISTORY_NS:
+        history.pop(0)
     if j in show:
         print(f"({j}, {[*aim.flatten().tolist(), 0.0, *ANTENNAS]}),")

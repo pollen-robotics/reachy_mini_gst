@@ -14,9 +14,13 @@
 //!   aim 15% toward the target, and pushes one target stamped with the tick
 //!   time. Camera rate and inference stalls never slow the output down.
 //!
-//! One difference from the daemon until there is FK of measured joints: the
-//! look-at starts from the last commanded aim, not the measured head pose.
+//! The look-at starts from the head pose when the frame was captured, as in
+//! reachy_mini #1396: frames are 50-150 ms old when a tick takes them, and
+//! the head may have turned meanwhile. Until there is FK of measured joints,
+//! that pose is the commanded aim at capture time, interpolated from a one
+//! second history of ticks; buffer PTS and tick times share the running time.
 
+use std::collections::VecDeque;
 use std::sync::{LazyLock, Mutex};
 
 use gst::glib;
@@ -45,6 +49,8 @@ const PITCH_TRIM_DEG: f64 = 15.0;
 const AIM_ALPHA: f64 = 0.15;
 const TICK: gst::ClockTime = gst::ClockTime::from_mseconds(20);
 const LOST_TIMEOUT: gst::ClockTime = gst::ClockTime::from_seconds(2);
+// How far back commanded aims are kept to find the head pose at capture.
+const POSE_HISTORY: gst::ClockTime = gst::ClockTime::from_seconds(1);
 const INIT_ANTENNAS: [f64; 2] = [-0.1745, 0.1745];
 
 /// face_detector.Face, in pixels.
@@ -191,15 +197,26 @@ struct Detection {
     intrinsics: Option<Intrinsics>,
     tracker: Tracker,
     filter: CenterFilter,
-    /// The latest observation not yet taken by a tick: the filtered nose
-    /// center, or None for a frame without the tracked face.
-    pending: Option<Option<[f64; 2]>>,
+    /// The video's segment, to turn frame PTS into running time.
+    segment: gst::FormattedSegment<gst::ClockTime>,
+    /// The latest observation not yet taken by a tick.
+    pending: Option<Observation>,
     eos: bool,
+}
+
+/// One frame's outcome: the filtered nose center (None without the
+/// tracked face) and the frame's capture time, as running time.
+#[derive(Debug, Clone, Copy)]
+struct Observation {
+    center: Option<[f64; 2]>,
+    captured: Option<gst::ClockTime>,
 }
 
 /// Control side: what the 50 Hz tick owns.
 struct Control {
     aim: Pose,
+    /// (tick time, aim sent) for the last POSE_HISTORY, oldest first.
+    history: VecDeque<(gst::ClockTime, Pose)>,
     target: Option<Pose>,
     last_seen: Option<gst::ClockTime>,
     next_tick: u64,
@@ -212,6 +229,7 @@ impl Default for Control {
     fn default() -> Self {
         Self {
             aim: IDENTITY,
+            history: VecDeque::from([(gst::ClockTime::ZERO, IDENTITY)]),
             target: None,
             last_seen: None,
             next_tick: 1,
@@ -223,18 +241,38 @@ impl Default for Control {
 }
 
 impl Control {
+    /// The commanded aim at time `t`, interpolated between ticks; the oldest
+    /// kept if `t` is older, the latest if `t` is after the last tick.
+    fn aim_at(&self, t: gst::ClockTime) -> Option<Pose> {
+        let after = self.history.iter().position(|&(time, _)| time > t);
+        match after {
+            Some(0) => Some(self.history[0].1),
+            Some(i) => {
+                let ((t0, a), (t1, b)) = (self.history[i - 1], self.history[i]);
+                let alpha = (t - t0).nseconds() as f64 / (t1 - t0).nseconds() as f64;
+                linear_pose_interpolation(&a, &b, alpha, false)
+            }
+            None => self.history.back().map(|&(_, aim)| aim),
+        }
+    }
+
     /// step_head_tracking at tick time `now`, with the latest observation.
     fn step(
         &mut self,
-        observation: Option<Option<[f64; 2]>>,
+        observation: Option<Observation>,
         now: gst::ClockTime,
         frame: Option<((f64, f64), Intrinsics)>,
     ) -> Option<Pose> {
-        if let (Some(Some(center)), Some(((w, h), k))) = (observation, frame) {
-            // set_tracking_face
+        if let (Some(obs), Some(((w, h), k))) = (observation, frame)
+            && let (Some(center), Some(captured)) = (obs.center, obs.captured)
+        {
+            // set_tracking_face, from the head pose when the frame was
+            // captured, not now: the head may have turned since, and using
+            // the current pose counts that turn twice (reachy_mini #1396).
+            let head = self.aim_at(captured)?;
             let u = (center[0] + 1.0) * 0.5 * (w - 1.0).max(1.0);
             let v = (center[1] + 1.0) * 0.5 * (h - 1.0).max(1.0);
-            let look = look_at_image_pose(u, v, &k, &self.aim);
+            let look = look_at_image_pose(u, v, &k, &head);
             let [roll, pitch, yaw] = as_euler_xyz(&from_matrix(rotation(&look))?);
             let trimmed = from_euler_xyz(roll, pitch + PITCH_TRIM_DEG.to_radians(), yaw);
             self.target = Some(compose(&trimmed, [look[3], look[7], look[11]]));
@@ -248,6 +286,11 @@ impl Control {
         }
         if let Some(target) = self.target {
             self.aim = linear_pose_interpolation(&self.aim, &target, AIM_ALPHA, false)?;
+        }
+        self.history.push_back((now, self.aim));
+        // Keep one entry older than the window, to interpolate at its edge.
+        while self.history.len() > 2 && now.saturating_sub(self.history[1].0) > POSE_HISTORY {
+            self.history.pop_front();
         }
         Some(self.aim)
     }
@@ -309,7 +352,8 @@ impl FaceTrack {
             d.filter.reset();
         }
         let center = tracked.map(|face| d.filter.update(face.center(w, h)));
-        d.pending = Some(center);
+        let captured = d.segment.to_running_time(buffer.pts());
+        d.pending = Some(Observation { center, captured });
         gst::trace!(
             CAT,
             imp = self,
@@ -342,7 +386,18 @@ impl FaceTrack {
         match event.view() {
             EventView::Caps(c) => self.set_video_caps(c.caps()),
             // The video's stream and timeline don't describe the control stream.
-            EventView::StreamStart(_) | EventView::Segment(_) => true,
+            EventView::Segment(e) => {
+                match e.segment().downcast_ref::<gst::ClockTime>() {
+                    Some(segment) => self.detection.lock().unwrap().segment = segment.clone(),
+                    None => gst::warning!(
+                        CAT,
+                        imp = self,
+                        "Video segment not in time, capture times unknown"
+                    ),
+                }
+                true
+            }
+            EventView::StreamStart(_) => true,
             EventView::FlushStart(_) | EventView::FlushStop(_) => true,
             EventView::Eos(_) => {
                 // The tick task forwards it, so the pipeline ends with -e.

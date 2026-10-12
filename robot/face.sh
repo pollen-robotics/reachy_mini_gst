@@ -6,7 +6,7 @@
 D=/tmp/reachy_gst
 export LD_LIBRARY_PATH=$D/lib GST_PLUGIN_PATH=$D GST_REGISTRY=$D/registry.bin
 export ORT_SHIM_TARGET=/venvs/mini_daemon/lib/python3.12/site-packages/onnxruntime/capi/libonnxruntime.so.1.27.0
-export GST_DEBUG="${GST_DEBUG:-reachyfacetrack:7,yunettensordec:4,reachyminisink:5}" GST_DEBUG_FILE=$D/face.log
+export GST_DEBUG="${GST_DEBUG:-reachyfacetrack:7,yunettensordec:4,reachyik:4,reachyminisink:5}" GST_DEBUG_FILE=$D/face.log
 if [ "$1" = dry ]; then
   SINK="fakesink sync=false"
 else
