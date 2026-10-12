@@ -18,11 +18,20 @@ from pathlib import Path
 
 CAPTURE = ["camera:src", "capsfilter0:src", "scale:src", "capsfilter1:src", "pad:src"]
 INFERENCE = ["drop:src", "onnx:src", "decoder:src", "tracker:src", "ik:src"]
+# (upstream pad, downstream pad, label). Pad names shift by one when a
+# videorate (detection cap) leads the chain.
 COSTS = [
-    ("capsfilter0:src", "scale:src", "scale: NV21 1280x720 -> RGB 320x180"),
-    ("capsfilter1:src", "pad:src", "videobox (pad to 320x192)"),
     ("drop:src", "onnx:src", "onnxinference (YuNet)"),
     ("onnx:src", "decoder:src", "yunettensordec"),
+]
+COSTS_CAPTURE = [
+    ("capsfilter0:src", "scale:src", "scale: NV21 1280x720 -> RGB 320x180"),
+    ("capsfilter1:src", "pad:src", "videobox (pad to 320x192)"),
+]
+COSTS_CAPTURE_RATE = [
+    ("capsfilter0:src", "rate:src", "videorate (detection cap)"),
+    ("capsfilter1:src", "scale:src", "scale: NV21 1280x720 -> RGB 320x180"),
+    ("capsfilter2:src", "pad:src", "videobox (pad to 320x192)"),
 ]
 
 d = Path(sys.argv[1])
@@ -48,11 +57,14 @@ span_s = (push["camera:src"][-1][0] - push["camera:src"][0][0]) / 1e9
 camera_n, inferred_n, ik_n = len(push["camera:src"]), len(push["drop:src"]), len(push["ik:src"])
 print(f"Run: {span_s:.1f} s of camera")
 print(f"  camera frames      {camera_n:4}  {camera_n / span_s:5.1f} fps")
+if "rate:src" in push:
+    kept = len(push["rate:src"])
+    print(f"  kept by videorate  {kept:4}  {kept / span_s:5.1f} fps")
 print(f"  through inference  {inferred_n:4}  {inferred_n / span_s:5.1f} fps  ({camera_n - inferred_n} dropped by the leaky queue)")
 print(f"  targets out of IK  {ik_n:4}  {ik_n / span_s:5.1f} Hz   ({len(push['tracker:src']) - ik_n} of {len(push['tracker:src'])} dropped as out of reach)")
 
 print("\nPer-element cost (ms):")
-for up, down, label in COSTS:
+for up, down, label in (COSTS_CAPTURE_RATE if "rate:src" in push else COSTS_CAPTURE) + COSTS:
     a, b = push.get(up, []), push.get(down, [])
     if a and len(a) == len(b):
         print(f"  {label:<48} {stats([(x[1] - y[1]) / 1e6 for x, y in zip(a, b)], 'ms')}")
