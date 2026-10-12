@@ -76,5 +76,10 @@ python3 scripts/trace_summary.py target-docker/dryrun   # push timings, IK cost,
 dot -Tsvg target-docker/dryrun/*PAUSED_PLAYING.dot      # pipeline graph (graphviz is in the image)
 ```
 
+`gst-launch-1.0`'s automatic dumps truncate long property values. For a
+full-detail graph, add `pipeline-snapshot(dot-dir=/build/dryrun)` to
+`GST_TRACERS` and send the process `SIGUSR1` while it plays. Properties at
+their default value never appear in DOT dumps; set them explicitly to see them.
+
 The core `latency` tracer hangs with trixie's GStreamer 1.26.2, even on
 `audiotestsrc ! fakesink`. Leave it out.
