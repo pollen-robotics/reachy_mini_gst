@@ -5,6 +5,9 @@ D=/tmp/reachy_gst; P=$D/perf
 rm -rf $P && mkdir -p $P
 export LD_LIBRARY_PATH=$D/lib GST_PLUGIN_PATH=$D:$D/tracers GST_REGISTRY=$D/registry.bin
 export ORT_SHIM_TARGET=/venvs/mini_daemon/lib/python3.12/site-packages/onnxruntime/capi/libonnxruntime.so.1.27.0
+# A plugin that once failed to load stays blacklisted in the registry cache
+# (e.g. scanned mid-deploy): rebuild the cache if onnxinference is missing.
+gst-inspect-1.0 onnxinference >/dev/null 2>&1 || rm -f "$GST_REGISTRY"
 export GST_TRACERS="pad-push-timings(file=$P/pad_push_timings.csv);buffer-lateness(file=$P/buffer_lateness.csv);queue-levels(file=$P/queue_levels.csv);rusage;pipeline-snapshot(dot-dir=$P,dot-ts=false)"
 export GST_DEBUG="GST_TRACER:7,reachyfacetrack:7,yunettensordec:4" GST_DEBUG_FILE=$P/gst.log GST_DEBUG_NO_COLOR=1
 # Detection rate, as the daemon's (10 fps IPC feed, #1263; videorate in #1288).
