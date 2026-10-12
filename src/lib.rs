@@ -2,11 +2,12 @@
 
 //! GStreamer elements driving Reachy Mini's motors.
 //!
-//! `filesrc location=move.json ! reachymoveparse ! reachyik`
+//! `filesrc location=move.json ! reachymoveparse ! reachyik ! reachyminisink serial-port=...`
 
 use gst::glib;
 
 mod reachyik;
+mod reachyminisink;
 mod reachymoveparse;
 
 /// Head pose (4x4 row-major), body yaw, antennas [right, left]: 19 f64 LE.
@@ -27,7 +28,8 @@ pub(crate) fn from_bytes(bytes: &[u8]) -> Vec<f64> {
 
 fn plugin_init(plugin: &gst::Plugin) -> Result<(), glib::BoolError> {
     reachymoveparse::register(plugin)?;
-    reachyik::register(plugin)
+    reachyik::register(plugin)?;
+    reachyminisink::register(plugin)
 }
 
 gst::plugin_define!(

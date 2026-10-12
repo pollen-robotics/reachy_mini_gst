@@ -1,0 +1,53 @@
+# reachy_mini_gst
+
+GStreamer elements that drive Reachy Mini's motors, to try GStreamer as the
+orchestrator of a Rust daemon. First use case: play a recorded move.
+
+```
+filesrc location=wake-mini-up.json ! reachymoveparse ! reachyik ! reachyminisink serial-port=<motor bus port>
+```
+
+| Element | Role |
+|---|---|
+| `reachymoveparse` | Recorded-move JSON (the HF emotions/dances libraries) in, one timestamped target buffer per frame out. The sink's clock sync paces the move. |
+| `reachyik` | Head pose, body yaw and antennas in, the 9 motor goals out. Same IK as the daemon's default `AnalyticalKinematics`. Unreachable poses are dropped. |
+| `reachyminisink` | Writes goals to the motors. Torque on at start, after pinning goals to the present pose. On stop, ramps the P gains to 0 over `release-duration` ms (default 2000, 0 keeps torque) so the head sinks instead of dropping. |
+
+Caps: `application/x-reachy-target` (19 f64: 4x4 head pose row-major, body
+yaw, antennas) and `application/x-reachy-joints` (9 f64: body yaw, stewart
+1-6, antennas), little-endian.
+
+Depends on local `optional-python` branches of `reachy_mini_rust_kinematics`
+and `reachy_mini_motor_controller`, which make pyo3 optional.
+`data/kinematics_data.json` is a copy of reachy_mini's asset.
+
+## Build and test
+
+GStreamer dev packages come from Docker, nothing is installed on the host.
+Both images are Debian trixie, like ReachyMiniOS.
+
+```sh
+docker build --target native -t reachy-mini-gst:native docker/
+docker build --target cross -t reachy-mini-gst:cross docker/
+
+run() {  # run <image> <target-subdir> <cmd...>
+  docker run --rm --user "$(id -u):$(id -g)" \
+    -v "$(realpath ..):$(realpath ..):ro" -v "$PWD/target-docker:/build" \
+    -v "$HOME/.cache/huggingface/hub:/hf:ro" -e HF_HUB_CACHE=/hf \
+    -e CARGO_HOME=/build/cargo -e CARGO_TARGET_DIR="/build/$2" -w "$PWD" "$1" "${@:3}"
+}
+mkdir -p target-docker
+run reachy-mini-gst:native native cargo test           # no hardware needed
+run reachy-mini-gst:cross cross cargo build --release --target aarch64-unknown-linux-gnu
+# -> target-docker/cross/aarch64-unknown-linux-gnu/release/libgstreachymini.so
+```
+
+The tests need `pollen-robotics/reachy-mini-emotions-library` in the HF
+cache. They check the IK against the daemon's Python IK (reference values from
+`scripts/ik_ref.py`), timestamps, output caps and TIME segment, and dropped frames.
+
+## On the robot
+
+Stop the daemon first, it owns the motor bus. Copy the `.so` to a directory
+on `GST_PLUGIN_PATH`, then run the pipeline above. Start from the sleep pose:
+`wake-mini-up.json` begins there, so torque on doesn't snap.
