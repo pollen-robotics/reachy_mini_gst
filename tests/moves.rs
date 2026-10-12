@@ -185,3 +185,24 @@ fn interp_matches_python_on_irregular_move() {
 fn interp_matches_python_on_50hz_move() {
     check_interp("amazed1", &AMAZED_INTERP_REF);
 }
+
+/// The committed wake-up move (scripts/gen_wake_up.py) plays end to end:
+/// every 20 ms frame reaches IK, nothing is dropped.
+#[test]
+fn wake_up_fixture_plays_through_ik() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/wake_up.json");
+    let json = std::fs::read(path).unwrap();
+
+    let mut h = play("reachymoveparse ! reachyinterp ! reachyik", &json);
+    let out = pull_all(&mut h);
+
+    // 99 grid points before the 1.98 s last frame, then the last frame.
+    assert_eq!(out.len(), 100);
+    for (k, (pts, joints)) in out.iter().enumerate() {
+        assert_eq!(pts.mseconds(), k as u64 * 20, "frame {k}");
+        assert_eq!(joints.len(), 9);
+    }
+    // Antennas end on the daemon's INIT_ANTENNAS_JOINT_POSITIONS.
+    let last = &out[99].1;
+    assert!((last[7] + 0.1745).abs() < 1e-12 && (last[8] - 0.1745).abs() < 1e-12);
+}

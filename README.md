@@ -15,8 +15,15 @@ filesrc location=wake-mini-up.json ! reachymoveparse ! reachyinterp ! reachyik !
 | `reachyik` | Head pose, body yaw and antennas in, the 9 motor goals out. Same IK as the daemon's default `AnalyticalKinematics`. Unreachable poses are dropped. |
 | `reachyminisink` | Writes goals to the motors. Torque on at start, after pinning goals to the present pose. On stop, ramps the P gains to 0 over `release-duration` ms (default 2000, 0 keeps torque) so the head sinks instead of dropping. |
 
-The daemon's `wake_up` motion (lift, pause, 20° roll nod, back), chained
-with `concat`; `release-duration=0` keeps the head up afterwards:
+`tests/wake_up.json` is the daemon's `wake_up` motion (lift, pause, 20° roll
+nod, back) as a recorded move, generated from `GotoMove` by
+`scripts/gen_wake_up.py`. It starts at the sleep pose:
+
+```sh
+gst-launch-1.0 -e filesrc location=tests/wake_up.json ! reachymoveparse ! reachyinterp ! reachyik ! reachyminisink serial-port=<motor bus port> release-duration=0
+```
+
+The same motion live from `reachygoto`, chained with `concat`; `release-duration=0` keeps the head up afterwards:
 
 ```sh
 I="<0.0, 0.0, 0.0, 0.0, 0.0, 0.0>"; R="<0.0, 0.0, 0.0, 20.0, 0.0, 0.0>"; A="<-0.1745, 0.1745>"
