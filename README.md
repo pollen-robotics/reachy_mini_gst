@@ -114,22 +114,23 @@ the ONNX Runtime shim in `robot/ort-shim` (Debian's library crashes on the
 CM4). The model is used through a copy made by
 `scripts/yunet_gst_model.py` (needs `python3-onnx`): onnxinference 1.26 needs
 a tensor id for every output, and always feeds RGB while YuNet expects BGR,
-so the copy has ids and a channel swap at its input. On the robot it keeps up with the camera at 30 fps:
+so the copy has ids, a channel swap at its input, and pads frames to multiples
+of 32 as FaceDetector does. On the robot it keeps up with the camera at 30 fps:
 
 Face tracking driving the head:
 
 ```sh
 libcamerasrc ! video/x-raw,width=1280,height=720 \
   ! videorate drop-only=true ! video/x-raw,framerate=10/1 ! v4l2convert \
-  ! video/x-raw,format=RGB,width=320,height=180 ! videobox bottom=-12 \
+  ! video/x-raw,format=RGB,width=320,height=180 \
   ! queue leaky=downstream max-size-buffers=1 \
   ! onnxinference model-file=face_detection_yunet_2026may_gst.onnx input-image-format=chw \
-  ! yunettensordec ! reachyfacetrack image-height=180 \
+  ! yunettensordec ! reachyfacetrack \
   ! reachyik ! reachyminisink serial-port=<motor bus port> sync=false
 ```
 
 Detection runs at 10 fps, like the daemon (its camera IPC feed is capped at
-10 fps, #1263, and #1288 adds the same videorate). `image-height=180` tells
-the tracker where the camera image ends inside the padded 192-line frame.
+10 fps, #1263, and #1288 adds the same videorate). The model copy pads frames
+to multiples of 32 itself, like FaceDetector, so 320x180 goes straight in.
 On the robot: targets at 50.8 Hz (max interval 20.2 ms), about half a core,
 56 ms from capture to observation.

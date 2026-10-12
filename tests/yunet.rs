@@ -86,7 +86,7 @@ fn decodes_like_python_face_detector() {
         "{MODEL} missing: run scripts/yunet_gst_model.py"
     );
     let mut h = gst_check::Harness::new_parse(&format!(
-        "videoconvert ! video/x-raw,format=RGB ! videobox bottom=-12 ! onnxinference model-file={MODEL} input-image-format=chw \
+        "videoconvert ! video/x-raw,format=RGB ! onnxinference model-file={MODEL} input-image-format=chw \
          ! yunettensordec score-threshold=0.015"
     ));
     h.set_src_caps_str("video/x-raw,format=BGR,width=320,height=180,framerate=30/1");

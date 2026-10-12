@@ -317,16 +317,17 @@ impl BaseTransformImpl for YunetTensorDec {
     fn set_caps(&self, incaps: &gst::Caps, _outcaps: &gst::Caps) -> Result<(), gst::LoggableError> {
         let info = gst_video::VideoInfo::from_caps(incaps)
             .map_err(|_| gst::loggable_error!(CAT, "Invalid video caps {}", incaps))?;
-        // YuNet's anchor grid needs stride-aligned input, like FaceDetector pads it.
-        if info.width() % 32 != 0 || info.height() % 32 != 0 {
-            return Err(gst::loggable_error!(
-                CAT,
-                "{}x{} is not a multiple of 32: pad it before onnxinference (videobox)",
-                info.width(),
-                info.height()
-            ));
-        }
-        *self.width.lock().unwrap() = Some(info.width() as usize);
+        // The model copy pads the frame to multiples of 32 (bottom, right),
+        // like FaceDetector: the anchor grid follows the padded width.
+        let padded = (info.width() as usize).div_ceil(32) * 32;
+        gst::debug!(
+            CAT,
+            imp = self,
+            "{}x{} frame, {padded} px anchor grid",
+            info.width(),
+            info.height()
+        );
+        *self.width.lock().unwrap() = Some(padded);
         Ok(())
     }
 

@@ -9,6 +9,9 @@ Two changes, written to a copy:
 - RGB input. onnxinference always hands models RGB channel order (it swaps
   BGR frames to R, G, B planes), but YuNet expects OpenCV's BGR. A Gather on
   the channel axis, indices [2, 1, 0], is prepended so the copy takes RGB.
+- Any input size. YuNet's anchor grid needs height and width multiples of
+  32; like FaceDetector, the copy pads the bottom and right with zeros up to
+  the next multiple ((-size) mod 32), so 320x180 frames need no videobox.
 
     python3 scripts/yunet_gst_model.py <yunet.onnx> <out.onnx>
 
@@ -24,14 +27,33 @@ src, dst = sys.argv[1:3]
 model = onnx.load(src)
 graph = model.graph
 
-# RGB input -> Gather(axis=1, [2, 1, 0]) -> the original BGR input name.
+# RGB input -> Gather(axis=1, [2, 1, 0]) -> Pad(bottom, right) -> the original input name.
 (bgr,) = graph.input
 rgb = helper.make_tensor_value_info(
     "input_rgb", bgr.type.tensor_type.elem_type, [d.dim_param or d.dim_value for d in bgr.type.tensor_type.shape.dim]
 )
-order = helper.make_tensor("rgb_to_bgr", TensorProto.INT64, [3], [2, 1, 0])
-graph.initializer.append(order)
-graph.node.insert(0, helper.make_node("Gather", ["input_rgb", "rgb_to_bgr"], [bgr.name], axis=1))
+graph.initializer.extend(
+    [
+        helper.make_tensor("rgb_to_bgr", TensorProto.INT64, [3], [2, 1, 0]),
+        helper.make_tensor("hw_axes", TensorProto.INT64, [2], [2, 3]),
+        helper.make_tensor("stride", TensorProto.INT64, [1], [32]),
+        helper.make_tensor("no_pads", TensorProto.INT64, [6], [0] * 6),
+        helper.make_tensor("zero", TensorProto.FLOAT, [], [0.0]),
+    ]
+)
+prologue = [
+    helper.make_node("Gather", ["input_rgb", "rgb_to_bgr"], ["input_bgr"], axis=1),
+    helper.make_node("Shape", ["input_bgr"], ["input_shape"]),
+    helper.make_node("Gather", ["input_shape", "hw_axes"], ["input_hw"], axis=0),
+    helper.make_node("Neg", ["input_hw"], ["minus_hw"]),
+    # Mod with fmod=0 follows the divisor's sign: (-180) mod 32 = 12.
+    helper.make_node("Mod", ["minus_hw", "stride"], ["pad_hw"]),
+    # [N, C, H, W begins] then [N, C, H, W ends]: only H and W ends grow.
+    helper.make_node("Concat", ["no_pads", "pad_hw"], ["pads"], axis=0),
+    helper.make_node("Pad", ["input_bgr", "pads", "zero"], [bgr.name], mode="constant"),
+]
+for node in reversed(prologue):
+    graph.node.insert(0, node)
 graph.input.remove(bgr)
 graph.input.insert(0, rgb)
 

@@ -58,7 +58,7 @@ fn faces_at(k: i32) -> Vec<ScriptedFace> {
 /// A frame with faces in yunettensordec's layout: face boxes CONTAINing
 /// 1x1 eye and nose boxes.
 fn frame(k: u64, faces: &[ScriptedFace]) -> gst::Buffer {
-    let mut buffer = gst::Buffer::from_mut_slice(vec![0u8; 320 * 192]);
+    let mut buffer = gst::Buffer::from_mut_slice(vec![0u8; 320 * 180]);
     {
         let b = buffer.get_mut().unwrap();
         b.set_pts(gst::ClockTime::from_nseconds(k * FRAME_NS));
@@ -87,9 +87,9 @@ fn frame(k: u64, faces: &[ScriptedFace]) -> gst::Buffer {
 #[test]
 fn ticks_at_50hz_like_python_head_tracking() {
     init();
-    let mut h = gst_check::Harness::new_parse("reachyfacetrack image-height=180");
+    let mut h = gst_check::Harness::new_parse("reachyfacetrack");
     h.use_testclock();
-    h.set_src_caps_str("video/x-raw,format=GRAY8,width=320,height=192,framerate=30/1");
+    h.set_src_caps_str("video/x-raw,format=GRAY8,width=320,height=180,framerate=30/1");
     h.play();
 
     let mut out = Vec::new();

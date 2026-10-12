@@ -175,18 +175,12 @@ fn look_at_image_pose(u: f64, v: f64, k: &Intrinsics, world_from_head: &Pose) ->
 
 #[derive(Debug, Clone, Copy)]
 struct Settings {
-    image_width: u32,
-    image_height: u32,
     crop_scale: f64,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self {
-            image_width: 0,
-            image_height: 0,
-            crop_scale: 1.0,
-        }
+        Self { crop_scale: 1.0 }
     }
 }
 
@@ -332,9 +326,7 @@ impl FaceTrack {
             return false;
         };
         let settings = *self.settings.lock().unwrap();
-        let or_frame = |v: u32, frame: u32| if v == 0 { frame } else { v };
-        let w = f64::from(or_frame(settings.image_width, info.width()));
-        let h = f64::from(or_frame(settings.image_height, info.height()));
+        let (w, h) = (f64::from(info.width()), f64::from(info.height()));
         let k = intrinsics_for_size(settings.crop_scale, w, h);
         gst::info!(CAT, imp = self, "Tracking on a {}x{} image: {:?}", w, h, k);
         let mut d = self.detection.lock().unwrap();
@@ -530,19 +522,11 @@ impl ObjectImpl for FaceTrack {
     fn properties() -> &'static [glib::ParamSpec] {
         static PROPERTIES: LazyLock<Vec<glib::ParamSpec>> = LazyLock::new(|| {
             vec![
-                glib::ParamSpecUInt::builder("image-width")
-                    .nick("Image width")
-                    .blurb("Width of the camera image within the frame, before padding. 0: the frame width")
-                    .mutable_ready()
-                    .build(),
-                glib::ParamSpecUInt::builder("image-height")
-                    .nick("Image height")
-                    .blurb("Height of the camera image within the frame, before padding. 0: the frame height")
-                    .mutable_ready()
-                    .build(),
                 glib::ParamSpecDouble::builder("crop-scale")
                     .nick("Crop scale")
-                    .blurb("Camera mode crop factor (CameraResolution's 4th value, 1.0 at 1280x720)")
+                    .blurb(
+                        "Camera mode crop factor (CameraResolution's 4th value, 1.0 at 1280x720)",
+                    )
                     .minimum(0.1)
                     .maximum(10.0)
                     .default_value(1.0)
@@ -557,8 +541,6 @@ impl ObjectImpl for FaceTrack {
     fn set_property(&self, _id: usize, value: &glib::Value, pspec: &glib::ParamSpec) {
         let mut settings = self.settings.lock().unwrap();
         match pspec.name() {
-            "image-width" => settings.image_width = value.get().expect("type checked upstream"),
-            "image-height" => settings.image_height = value.get().expect("type checked upstream"),
             "crop-scale" => settings.crop_scale = value.get().expect("type checked upstream"),
             _ => unimplemented!(),
         }
@@ -567,8 +549,6 @@ impl ObjectImpl for FaceTrack {
     fn property(&self, _id: usize, pspec: &glib::ParamSpec) -> glib::Value {
         let settings = self.settings.lock().unwrap();
         match pspec.name() {
-            "image-width" => settings.image_width.to_value(),
-            "image-height" => settings.image_height.to_value(),
             "crop-scale" => settings.crop_scale.to_value(),
             _ => unimplemented!(),
         }
