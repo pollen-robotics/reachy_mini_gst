@@ -3,8 +3,9 @@
 //! Writes joint goals to the motors, synced on the pipeline clock.
 //!
 //! Start: pin goals to the present positions, then torque on (no snap).
-//! Stop: ramp the position P gains to zero, torque off, restore the gains,
-//! so the head sinks instead of dropping.
+//! Stop: lower each motor's output cap (Goal PWM) from what it needs to hold
+//! the head down to zero, torque off, restore the caps, so the head lowers
+//! steadily instead of dropping.
 
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -25,41 +26,29 @@ static CAT: LazyLock<gst::DebugCategory> = LazyLock::new(|| {
     )
 });
 
-// XL330 control table, RAM area: writable with torque on.
-const POSITION_P_GAIN: u8 = 84;
+// XL330 control table. Goal PWM is in the RAM area, writable with torque on,
+// and caps the output voltage in position control too.
+const GOAL_PWM: u8 = 100;
+const PRESENT_PWM: u8 = 124;
 const RELEASE_RATE_HZ: f64 = 50.0;
-const DEFAULT_RELEASE_MS: u32 = 2000;
+const DEFAULT_RELEASE_MS: u32 = 5000;
 
 type Error = Box<dyn std::error::Error>;
 
-fn release(c: &mut Controller, duration: Duration) -> Result<(), Error> {
-    let mut gains = Vec::new();
-    for id in c.get_motor_name_id().into_values() {
-        let bytes = c.read_raw_bytes(id, POSITION_P_GAIN, 2)?;
-        let bytes: [u8; 2] = bytes
-            .get(..2)
-            .and_then(|s| s.try_into().ok())
-            .ok_or("short P gain read")?;
-        gains.push((id, u16::from_le_bytes(bytes)));
-    }
-    let steps = (duration.as_secs_f64() * RELEASE_RATE_HZ).ceil().max(1.0) as u32;
-    let t0 = Instant::now();
-    for k in 1..=steps {
-        let scale = 1.0 - f64::from(k) / f64::from(steps);
-        for &(id, gain) in &gains {
-            let g = (f64::from(gain) * scale).round() as u16;
-            c.write_raw_bytes(id, POSITION_P_GAIN, &g.to_le_bytes())?;
-        }
-        // Deadline-based so bus time doesn't stretch the ramp.
-        if let Some(wait) = (t0 + duration * k / steps).checked_duration_since(Instant::now()) {
-            std::thread::sleep(wait);
-        }
-    }
-    c.disable_torque()?;
-    for &(id, gain) in &gains {
-        c.write_raw_bytes(id, POSITION_P_GAIN, &gain.to_le_bytes())?;
-    }
-    Ok(())
+fn read_u16(c: &mut Controller, id: u8, addr: u8) -> Result<u16, Error> {
+    let bytes = c.read_raw_bytes(id, addr, 2)?;
+    let bytes: [u8; 2] = bytes
+        .get(..2)
+        .and_then(|s| s.try_into().ok())
+        .ok_or("short register read")?;
+    Ok(u16::from_le_bytes(bytes))
+}
+
+fn max_travel_deg(from: &[f64; 9], to: &[f64; 9]) -> f64 {
+    from.iter()
+        .zip(to)
+        .map(|(a, b)| (a - b).abs().to_degrees())
+        .fold(0.0, f64::max)
 }
 
 struct Settings {
@@ -89,6 +78,76 @@ enum State {
 pub struct Sink {
     settings: Mutex<Settings>,
     state: Mutex<State>,
+}
+
+impl Sink {
+    /// Softens the motors until the head rests, then cuts torque.
+    ///
+    /// A P-gain ramp can't do this: the head sags as 1/P and P is a small
+    /// integer near the end, so it drops in steps. Capping the output instead
+    /// (885 levels) lets gravity win gradually, and the capped motor's
+    /// back-EMF brakes the descent. Each cap starts at the PWM the motor uses
+    /// to hold the head now, so the head moves from the first step.
+    fn release(&self, c: &mut Controller, duration: Duration) -> Result<(), Error> {
+        // (id, Goal PWM to restore, holding PWM to start the ramp from)
+        let mut caps = Vec::new();
+        for id in c.get_motor_name_id().into_values() {
+            let goal = read_u16(c, id, GOAL_PWM)?;
+            let holding = (read_u16(c, id, PRESENT_PWM)? as i16).unsigned_abs();
+            caps.push((id, goal, holding.min(goal)));
+        }
+        caps.sort();
+        gst::debug!(
+            CAT,
+            imp = self,
+            "Release caps (id, goal PWM, holding PWM) {:?}",
+            caps
+        );
+
+        let start = c.read_all_positions()?;
+        let (mut at_90, mut last) = (start, start);
+        let steps = (duration.as_secs_f64() * RELEASE_RATE_HZ).ceil().max(1.0) as u32;
+        let t0 = Instant::now();
+        for k in 1..=steps {
+            let x = f64::from(k) / f64::from(steps);
+            for &(id, _, holding) in &caps {
+                let cap = (f64::from(holding) * (1.0 - x)).round() as u16;
+                c.write_raw_bytes(id, GOAL_PWM, &cap.to_le_bytes())?;
+            }
+            // Positions are for the log only: a missed read must not stop the release.
+            if let Ok(p) = c.read_all_positions() {
+                last = p;
+                gst::debug!(
+                    CAT,
+                    imp = self,
+                    "Release t={:.3} s cap x{:.2} joints {:?}",
+                    t0.elapsed().as_secs_f64(),
+                    1.0 - x,
+                    p
+                );
+            }
+            if k * 10 <= steps * 9 {
+                at_90 = last;
+            }
+            // Deadline-based so bus time doesn't stretch the ramp.
+            if let Some(wait) = (t0 + duration * k / steps).checked_duration_since(Instant::now()) {
+                std::thread::sleep(wait);
+            }
+        }
+        c.disable_torque()?;
+        for &(id, goal, _) in &caps {
+            c.write_raw_bytes(id, GOAL_PWM, &goal.to_le_bytes())?;
+        }
+        // A steady release moves about a tenth of the way in its last tenth.
+        gst::info!(
+            CAT,
+            imp = self,
+            "Released: max joint travel {:.1} deg, {:.1} deg of it in the last 10%",
+            max_travel_deg(&start, &last),
+            max_travel_deg(&at_90, &last)
+        );
+        Ok(())
+    }
 }
 
 #[glib::object_subclass]
@@ -220,7 +279,9 @@ impl BaseSinkImpl for Sink {
         let release_ms = self.settings.lock().unwrap().release_ms;
         if release_ms > 0 {
             gst::info!(CAT, imp = self, "Releasing torque over {} ms", release_ms);
-            if let Err(err) = release(&mut controller, Duration::from_millis(release_ms.into())) {
+            if let Err(err) =
+                self.release(&mut controller, Duration::from_millis(release_ms.into()))
+            {
                 gst::warning!(CAT, imp = self, "Soft release failed: {}", err);
             }
         }

@@ -13,7 +13,7 @@ filesrc location=wake-mini-up.json ! reachymoveparse ! reachyinterp ! reachyik !
 | `reachygoto` | Source: a goto trajectory, port of the daemon's `GotoMove` (min-jerk by default, head through `linear_pose_interpolation` with yaw as a scalar). Poses are `<x, y, z (m), roll, pitch, yaw (deg)>` or 16 values. Defaults are `wake_up`'s lift: sleep pose to init pose, duration 20 ms per magic-mm. Starts from a given pose, not a measured one (no position source yet). |
 | `reachyinterp` | Resamples targets onto a fixed `rate` grid (default 50 Hz, the daemon's motor write rate) with the Python player's maths: `RecordedMove.evaluate` and `linear_pose_interpolation`, ported line for line. Evens out recordings with irregular timestamps. |
 | `reachyik` | Head pose, body yaw and antennas in, the 9 motor goals out. Same IK as the daemon's default `AnalyticalKinematics`. Unreachable poses are dropped. |
-| `reachyminisink` | Writes goals to the motors. Torque on at start, after pinning goals to the present pose. On stop, ramps the P gains to 0 over `release-duration` ms (default 2000, 0 keeps torque) so the head sinks instead of dropping. |
+| `reachyminisink` | Writes goals to the motors. Torque on at start, after pinning goals to the present pose. On stop, lowers each motor's output cap (Goal PWM) from its holding level to 0 over `release-duration` ms (default 5000, 0 keeps torque), then cuts torque, so the head lowers steadily instead of dropping. The release trace (joints every 20 ms) is at debug level `reachyminisink:5`. |
 
 `tests/wake_up.json` is the daemon's `wake_up` motion (lift, pause, 20° roll
 nod, back) as a recorded move, generated from `GotoMove` by
