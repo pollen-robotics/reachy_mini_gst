@@ -119,7 +119,7 @@ so the copy has ids and a channel swap at its input. On the robot it keeps up wi
 Face tracking driving the head:
 
 ```sh
-libcamerasrc ! video/x-raw,width=1280,height=720 ! videoconvertscale \
+libcamerasrc ! video/x-raw,width=1280,height=720 ! v4l2convert \
   ! video/x-raw,format=RGB,width=320,height=180 ! videobox bottom=-12 \
   ! queue leaky=downstream max-size-buffers=1 \
   ! onnxinference model-file=face_detection_yunet_2026may_gst.onnx input-image-format=chw \
