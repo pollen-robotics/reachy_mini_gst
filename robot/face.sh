@@ -1,0 +1,19 @@
+#!/bin/sh
+# Face tracking on the robot, with the plugin and model from /tmp/reachy_gst.
+#   face.sh       drive the head
+#   face.sh dry   stop at reachyik, no motors
+# Log (tracker trace, sink): /tmp/reachy_gst/face.log
+D=/tmp/reachy_gst
+export LD_LIBRARY_PATH=$D/lib GST_PLUGIN_PATH=$D GST_REGISTRY=$D/registry.bin
+export ORT_SHIM_TARGET=/venvs/mini_daemon/lib/python3.12/site-packages/onnxruntime/capi/libonnxruntime.so.1.27.0
+export GST_DEBUG="${GST_DEBUG:-reachyfacetrack:7,yunettensordec:4,reachyminisink:5}" GST_DEBUG_FILE=$D/face.log
+if [ "$1" = dry ]; then
+  SINK="fakesink sync=false"
+else
+  SINK="reachyminisink serial-port=/dev/ttyAMA3 sync=false"
+fi
+exec gst-launch-1.0 -e libcamerasrc ! video/x-raw,width=1280,height=720 ! videoconvertscale \
+  ! video/x-raw,format=RGB,width=320,height=180 ! videobox bottom=-12 \
+  ! queue leaky=downstream max-size-buffers=1 \
+  ! onnxinference model-file=$D/face_detection_yunet_2026may_gst.onnx input-image-format=chw \
+  ! yunettensordec ! reachyfacetrack image-height=180 ! reachyik ! $SINK
