@@ -10,9 +10,22 @@ filesrc location=wake-mini-up.json ! reachymoveparse ! reachyinterp ! reachyik !
 | Element | Role |
 |---|---|
 | `reachymoveparse` | Recorded-move JSON (the HF emotions/dances libraries) in, one timestamped target buffer per frame out. The sink's clock sync paces the move. |
+| `reachygoto` | Source: a goto trajectory, port of the daemon's `GotoMove` (min-jerk by default, head through `linear_pose_interpolation` with yaw as a scalar). Poses are `<x, y, z (m), roll, pitch, yaw (deg)>` or 16 values. Defaults are `wake_up`'s lift: sleep pose to init pose, duration 20 ms per magic-mm. Starts from a given pose, not a measured one (no position source yet). |
 | `reachyinterp` | Resamples targets onto a fixed `rate` grid (default 50 Hz, the daemon's motor write rate) with the Python player's maths: `RecordedMove.evaluate` and `linear_pose_interpolation`, ported line for line. Evens out recordings with irregular timestamps. |
 | `reachyik` | Head pose, body yaw and antennas in, the 9 motor goals out. Same IK as the daemon's default `AnalyticalKinematics`. Unreachable poses are dropped. |
 | `reachyminisink` | Writes goals to the motors. Torque on at start, after pinning goals to the present pose. On stop, ramps the P gains to 0 over `release-duration` ms (default 2000, 0 keeps torque) so the head sinks instead of dropping. |
+
+The daemon's `wake_up` motion (lift, pause, 20° roll nod, back), chained
+with `concat`; `release-duration=0` keeps the head up afterwards:
+
+```sh
+I="<0.0, 0.0, 0.0, 0.0, 0.0, 0.0>"; R="<0.0, 0.0, 0.0, 20.0, 0.0, 0.0>"; A="<-0.1745, 0.1745>"
+gst-launch-1.0 -e concat name=c ! reachyik ! reachyminisink serial-port=<motor bus port> release-duration=0 \
+  reachygoto ! c. \
+  reachygoto start-head="$I" head="$I" start-antennas="$A" antennas="$A" duration=0.1 ! c. \
+  reachygoto start-head="$I" head="$R" start-antennas="$A" antennas="$A" duration=0.2 ! c. \
+  reachygoto start-head="$R" head="$I" start-antennas="$A" antennas="$A" duration=0.2 ! c.
+```
 
 Caps: `application/x-reachy-target` (19 f64: 4x4 head pose row-major, body
 yaw, antennas) and `application/x-reachy-joints` (9 f64: body yaw, stewart
@@ -46,7 +59,8 @@ run reachy-mini-gst:cross cross cargo build --release --target aarch64-unknown-l
 The tests need `pollen-robotics/reachy-mini-emotions-library` in the HF
 cache. They check the IK against the daemon's Python IK (reference values from
 `scripts/ik_ref.py`), the interpolation against `RecordedMove.evaluate`
-(`scripts/interp_ref.py`), timestamps, output caps and TIME segment, and
+(`scripts/interp_ref.py`), the goto against `GotoMove`
+(`scripts/goto_ref.py`), timestamps, output caps and TIME segment, and
 dropped frames. `cargo test` doesn't refresh the plugin `.so`: run
 `cargo build` before using it with `gst-launch-1.0`.
 

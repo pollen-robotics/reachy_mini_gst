@@ -5,18 +5,17 @@
 //! Each grid time is evaluated as `RecordedMove.evaluate` does: the two
 //! surrounding frames (`bisect_right` semantics), linear antennas and body
 //! yaw, and `linear_pose_interpolation` for the head (geodesic slerp through
-//! the rotation vector, linear translation). The rotation helpers port
-//! reachy_mini's `utils/rotation.py` line for line, so the output matches the
-//! Python player to float precision.
+//! the rotation vector, linear translation), all from the line-for-line
+//! ports in `pose.rs`, so the output matches the Python player to float
+//! precision.
 
 use std::sync::{LazyLock, Mutex};
 
+use crate::pose::linear_pose_interpolation;
+use crate::{TARGET_CAPS, TARGET_LEN, from_bytes, to_bytes};
 use gst::glib;
 use gst::prelude::*;
 use gst::subclass::prelude::*;
-use nalgebra::{Matrix3, Vector3};
-
-use crate::{TARGET_CAPS, TARGET_LEN, from_bytes, to_bytes};
 
 static CAT: LazyLock<gst::DebugCategory> = LazyLock::new(|| {
     gst::DebugCategory::new(
@@ -31,99 +30,15 @@ const DEFAULT_RATE: u32 = 50;
 
 type Target = [f64; TARGET_LEN];
 
-/// Rotation.from_matrix: nearest rotation (SVD), None if det <= 0.
-fn from_matrix(m: Matrix3<f64>) -> Option<Matrix3<f64>> {
-    if m.determinant() <= 0.0 {
-        return None;
-    }
-    let svd = m.svd(true, true);
-    let (mut u, v_t) = (svd.u?, svd.v_t?);
-    let mut r = u * v_t;
-    if r.determinant() < 0.0 {
-        // nalgebra doesn't sort singular values: flip the smallest one's column.
-        let smallest = svd.singular_values.imin();
-        u.column_mut(smallest).neg_mut();
-        r = u * v_t;
-    }
-    Some(r)
-}
-
-/// Rotation.from_rotvec (Rodrigues).
-fn from_rotvec(v: Vector3<f64>) -> Matrix3<f64> {
-    let theta = v.norm();
-    if theta < 1e-12 {
-        let k = v.cross_matrix();
-        return Matrix3::identity() + k + 0.5 * (k * k);
-    }
-    let k = (v / theta).cross_matrix();
-    Matrix3::identity() + theta.sin() * k + (1.0 - theta.cos()) * (k * k)
-}
-
-/// Rotation.as_rotvec (Shepperd's quaternion extraction).
-fn as_rotvec(m: &Matrix3<f64>) -> Vector3<f64> {
-    let trace = m[(0, 0)] + m[(1, 1)] + m[(2, 2)];
-    let (w, xyz) = if trace > 0.0 {
-        let s = (trace + 1.0).sqrt() * 2.0;
-        let xyz = Vector3::new(
-            m[(2, 1)] - m[(1, 2)],
-            m[(0, 2)] - m[(2, 0)],
-            m[(1, 0)] - m[(0, 1)],
-        ) / s;
-        (0.25 * s, xyz)
-    } else if m[(0, 0)] > m[(1, 1)] && m[(0, 0)] > m[(2, 2)] {
-        let s = (1.0 + m[(0, 0)] - m[(1, 1)] - m[(2, 2)]).sqrt() * 2.0;
-        let xyz = Vector3::new(
-            0.25 * s,
-            (m[(0, 1)] + m[(1, 0)]) / s,
-            (m[(0, 2)] + m[(2, 0)]) / s,
-        );
-        ((m[(2, 1)] - m[(1, 2)]) / s, xyz)
-    } else if m[(1, 1)] > m[(2, 2)] {
-        let s = (1.0 + m[(1, 1)] - m[(0, 0)] - m[(2, 2)]).sqrt() * 2.0;
-        let xyz = Vector3::new(
-            (m[(0, 1)] + m[(1, 0)]) / s,
-            0.25 * s,
-            (m[(1, 2)] + m[(2, 1)]) / s,
-        );
-        ((m[(0, 2)] - m[(2, 0)]) / s, xyz)
-    } else {
-        let s = (1.0 + m[(2, 2)] - m[(0, 0)] - m[(1, 1)]).sqrt() * 2.0;
-        let xyz = Vector3::new(
-            (m[(0, 2)] + m[(2, 0)]) / s,
-            (m[(1, 2)] + m[(2, 1)]) / s,
-            0.25 * s,
-        );
-        ((m[(1, 0)] - m[(0, 1)]) / s, xyz)
-    };
-    let (w, xyz) = if w < 0.0 { (-w, -xyz) } else { (w, xyz) };
-    let norm = xyz.norm();
-    if norm < 1e-12 {
-        2.0 * xyz
-    } else {
-        xyz * (2.0 * norm.atan2(w) / norm)
-    }
-}
-
 fn lerp(v0: f64, v1: f64, alpha: f64) -> f64 {
     v0 + alpha * (v1 - v0)
 }
 
 /// RecordedMove.evaluate between two frames. None on a degenerate rotation.
 fn interpolate(a: &Target, b: &Target, alpha: f64) -> Option<Target> {
-    let rot = |t: &Target| Matrix3::from_fn(|r, c| t[r * 4 + c]);
-    let (rot_start, rot_end) = (from_matrix(rot(a))?, from_matrix(rot(b))?);
-    let rotvec_rel = as_rotvec(&(rot_start.transpose() * rot_end));
-    let rot_interp = rot_start * from_rotvec(rotvec_rel * alpha);
-
+    let head = linear_pose_interpolation(&a[..16], &b[..16], alpha, false)?;
     let mut out = [0.0; TARGET_LEN];
-    for r in 0..3 {
-        for c in 0..3 {
-            out[r * 4 + c] = rot_interp[(r, c)];
-        }
-        let i = r * 4 + 3;
-        out[i] = a[i] + (b[i] - a[i]) * alpha;
-    }
-    out[15] = 1.0;
+    out[..16].copy_from_slice(&head);
     for i in 16..TARGET_LEN {
         out[i] = lerp(a[i], b[i], alpha);
     }

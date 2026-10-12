@@ -6,6 +6,8 @@
 
 use gst::glib;
 
+mod pose;
+mod reachygoto;
 mod reachyik;
 mod reachyinterp;
 mod reachyminisink;
@@ -29,6 +31,7 @@ pub(crate) fn from_bytes(bytes: &[u8]) -> Vec<f64> {
 
 fn plugin_init(plugin: &gst::Plugin) -> Result<(), glib::BoolError> {
     reachymoveparse::register(plugin)?;
+    reachygoto::register(plugin)?;
     reachyinterp::register(plugin)?;
     reachyik::register(plugin)?;
     reachyminisink::register(plugin)

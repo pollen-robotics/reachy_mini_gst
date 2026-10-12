@@ -21,7 +21,7 @@ reachy_mini_rust_kinematics = { path = "../reachy_mini_rust_kinematics/reachy_mi
 reachy-mini-motor-controller = { path = "../reachy_mini_motor_controller/reachy_mini_motor_controller_optional_python", default-features = false }
 
 [dev-dependencies]
-gst-check = { package = "gstreamer-check", version = "0.25" }
+gst-check = { package = "gstreamer-check", version = "0.25", features = ["v1_18"] }
 
 [build-dependencies]
 gst-plugin-version-helper = "0.8"
