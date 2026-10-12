@@ -5,10 +5,19 @@
 // only imports these two symbols; everything else goes through the OrtApi
 // table, which newer ONNX Runtime still serves for API version 21. Forward
 // both to a working ONNX Runtime given by ORT_SHIM_TARGET.
+//
+// onnxinference 1.26 has no thread setting, and ONNX Runtime's default pool
+// (one thread per core, busy-waiting between runs) saturates the CM4. The
+// table handed to the plugin wraps CreateSession to use ORT_SHIM_THREADS
+// intra-op threads (default 1, as the daemon's FaceDetector), one inter-op
+// thread, and no spinning. ORT_SHIM_THREADS=0 keeps ONNX Runtime's defaults.
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+
+#include "onnxruntime_c_api.h"  // v1.21.0, the plugin's API version
 
 static void *target(const char *symbol) {
     static void *lib;
@@ -29,11 +38,72 @@ static void *target(const char *symbol) {
     return sym;
 }
 
-const void *OrtGetApiBase(void) {
-    return ((const void *(*)(void))target("OrtGetApiBase"))();
+static const OrtApiBase *real_base;
+static const OrtApi *real_api;
+static OrtApi patched;  // the v21 layout; newer tables only append
+static OrtApiBase base;
+static pthread_once_t once = PTHREAD_ONCE_INIT;
+
+static void check(OrtStatus *status, const char *what) {
+    if (status) {
+        fprintf(stderr, "ort_shim: %s failed: %s\n", what, real_api->GetErrorMessage(status));
+        real_api->ReleaseStatus(status);
+    }
 }
 
-void *OrtSessionOptionsAppendExecutionProvider_CPU(void *options, int use_arena) {
-    return ((void *(*)(void *, int))target("OrtSessionOptionsAppendExecutionProvider_CPU"))(
-        options, use_arena);
+static void limit_threads(const OrtSessionOptions *options) {
+    const char *env = getenv("ORT_SHIM_THREADS");
+    int threads = env ? atoi(env) : 1;
+    if (threads <= 0)
+        return;
+    // The plugin owns these options and only uses them to create this session.
+    OrtSessionOptions *o = (OrtSessionOptions *)options;
+    check(real_api->SetIntraOpNumThreads(o, threads), "SetIntraOpNumThreads");
+    check(real_api->SetInterOpNumThreads(o, 1), "SetInterOpNumThreads");
+    check(real_api->AddSessionConfigEntry(o, "session.intra_op.allow_spinning", "0"), "intra-op spinning");
+    check(real_api->AddSessionConfigEntry(o, "session.inter_op.allow_spinning", "0"), "inter-op spinning");
+    fprintf(stderr, "ort_shim: %d intra-op thread(s), no spinning\n", threads);
+}
+
+static OrtStatus *ORT_API_CALL create_session(const OrtEnv *env, const ORTCHAR_T *path,
+                                              const OrtSessionOptions *options, OrtSession **out) {
+    limit_threads(options);
+    return real_api->CreateSession(env, path, options, out);
+}
+
+static OrtStatus *ORT_API_CALL create_session_from_array(const OrtEnv *env, const void *data, size_t size,
+                                                         const OrtSessionOptions *options, OrtSession **out) {
+    limit_threads(options);
+    return real_api->CreateSessionFromArray(env, data, size, options, out);
+}
+
+static void patch(void) {
+    real_api = real_base->GetApi(ORT_API_VERSION);
+    if (!real_api)
+        return;
+    patched = *real_api;
+    patched.CreateSession = create_session;
+    patched.CreateSessionFromArray = create_session_from_array;
+}
+
+static const OrtApi *ORT_API_CALL get_api(uint32_t version) {
+    // Only the layout we know: other versions go through untouched.
+    if (version != ORT_API_VERSION)
+        return real_base->GetApi(version);
+    pthread_once(&once, patch);
+    return real_api ? &patched : NULL;
+}
+
+const OrtApiBase *OrtGetApiBase(void) {
+    if (!real_base) {
+        real_base = ((const OrtApiBase *(*)(void))target("OrtGetApiBase"))();
+        base.GetApi = get_api;
+        base.GetVersionString = real_base->GetVersionString;
+    }
+    return &base;
+}
+
+OrtStatus *OrtSessionOptionsAppendExecutionProvider_CPU(OrtSessionOptions *options, int use_arena) {
+    return ((OrtStatus * (*)(OrtSessionOptions *, int))
+                target("OrtSessionOptionsAppendExecutionProvider_CPU"))(options, use_arena);
 }

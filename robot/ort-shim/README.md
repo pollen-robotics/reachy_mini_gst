@@ -11,9 +11,17 @@ the rest goes through the OrtApi table, which newer ONNX Runtime still serves
 for API 21. This stand-in `libonnxruntime.so.1.21` forwards both to the
 library named by `ORT_SHIM_TARGET`.
 
+It also caps ONNX Runtime's threads, which onnxinference 1.26 can't do:
+the default pool (a thread per core, busy-waiting between runs) took all four
+CM4 cores. The table handed to the plugin wraps session creation to use
+`ORT_SHIM_THREADS` intra-op threads (default 1, like the daemon's
+FaceDetector), one inter-op thread, and no spinning; `ORT_SHIM_THREADS=0`
+keeps ONNX Runtime's defaults. `onnxruntime_c_api.h` is ONNX Runtime
+v1.21.0's (MIT), the plugin's API version.
+
 ```sh
-aarch64-linux-gnu-gcc -O2 -shared -fPIC -Wl,-soname,libonnxruntime.so.1.21 \
-  -Wl,--version-script=ort_shim.map -o libonnxruntime.so.1.21 ort_shim.c -ldl
+aarch64-linux-gnu-gcc -O2 -shared -fPIC -I. -Wl,-soname,libonnxruntime.so.1.21 \
+  -Wl,--version-script=ort_shim.map -o libonnxruntime.so.1.21 ort_shim.c -ldl -lpthread
 ```
 
 On the robot, with the shim in `/tmp/reachy_gst/lib`:
