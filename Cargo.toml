@@ -1,0 +1,26 @@
+[package]
+name = "reachy-mini-gst"
+version = "0.1.0"
+edition = "2024"
+description = "GStreamer elements driving Reachy Mini's motors"
+license = "Apache-2.0"
+
+[lib]
+name = "gstreachymini"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+gst = { package = "gstreamer", version = "0.25" }
+gst-base = { package = "gstreamer-base", version = "0.25" }
+nalgebra = "0.32"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Local `optional-python` branch: gates pyo3 behind a default feature,
+# which pure-Rust users turn off.
+reachy_mini_rust_kinematics = { path = "../reachy_mini_rust_kinematics/reachy_mini_rust_kinematics_optional_python", default-features = false }
+
+[dev-dependencies]
+gst-check = { package = "gstreamer-check", version = "0.25" }
+
+[build-dependencies]
+gst-plugin-version-helper = "0.8"

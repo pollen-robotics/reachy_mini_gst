@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! GStreamer elements driving Reachy Mini's motors.
+//!
+//! `filesrc location=move.json ! reachymoveparse ! reachyik`
+
+use gst::glib;
+
+mod reachyik;
+mod reachymoveparse;
+
+/// Head pose (4x4 row-major), body yaw, antennas [right, left]: 19 f64 LE.
+pub const TARGET_CAPS: &str = "application/x-reachy-target";
+pub const TARGET_LEN: usize = 19;
+/// Body yaw, stewart 1..6, antennas [right, left]: 9 f64 LE (motor bus order).
+pub const JOINTS_CAPS: &str = "application/x-reachy-joints";
+pub const JOINTS_LEN: usize = 9;
+
+pub(crate) fn to_bytes(values: &[f64]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+pub(crate) fn from_bytes(bytes: &[u8]) -> Vec<f64> {
+    let (chunks, _) = bytes.as_chunks::<8>();
+    chunks.iter().map(|c| f64::from_le_bytes(*c)).collect()
+}
+
+fn plugin_init(plugin: &gst::Plugin) -> Result<(), glib::BoolError> {
+    reachymoveparse::register(plugin)?;
+    reachyik::register(plugin)
+}
+
+gst::plugin_define!(
+    reachymini,
+    env!("CARGO_PKG_DESCRIPTION"),
+    plugin_init,
+    concat!(env!("CARGO_PKG_VERSION"), "-", env!("COMMIT_ID")),
+    "Apache 2.0",
+    env!("CARGO_PKG_NAME"),
+    env!("CARGO_PKG_NAME"),
+    "https://github.com/pollen-robotics",
+    env!("BUILD_REL_DATE")
+);
