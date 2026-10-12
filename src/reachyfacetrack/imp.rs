@@ -1,18 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Face detections in, head targets out: the daemon's head tracking.
+//! Face detections in, head targets out at 50 Hz: the daemon's head tracking.
 //!
 //! Ports reachy_mini's `vision/face_tracking.py` (Tracker, the adaptive
 //! center filter, to_observation) and `Backend.set_tracking_face` /
-//! `step_head_tracking`: follow one face, aim the head at its nose with
-//! `look_at_image_pose` plus a 15 degree pitch trim, ease the aim toward that
-//! target, and recenter 2 s after the face is lost. Reads the faces that
-//! `yunettensordec` attaches; outputs one target per video frame.
+//! `step_head_tracking`. Like the daemon, detection and control run apart:
 //!
-//! Two differences from the daemon, until there is FK of measured joints:
-//! the look-at starts from the last commanded aim, not the measured head
-//! pose, and the 15% per 20 ms tick easing is applied per frame as
-//! 1 - 0.85^(dt / 20 ms), the same for a fixed target.
+//! - each video frame (with `yunettensordec`'s faces) runs the tracker and
+//!   the center filter and leaves the latest observation;
+//! - a 50 Hz task on the pipeline clock is the control tick: it takes the
+//!   latest observation, aims at the nose with `look_at_image_pose` plus a
+//!   15 degree pitch trim, recenters 2 s after the face is lost, eases the
+//!   aim 15% toward the target, and pushes one target stamped with the tick
+//!   time. Camera rate and inference stalls never slow the output down.
+//!
+//! One difference from the daemon until there is FK of measured joints: the
+//! look-at starts from the last commanded aim, not the measured head pose.
 
 use std::sync::{LazyLock, Mutex};
 
@@ -20,7 +23,6 @@ use gst::glib;
 use gst::prelude::*;
 use gst::subclass::prelude::*;
 use gst_analytics::prelude::*;
-use gst_base::subclass::prelude::*;
 use nalgebra::{Matrix3, Vector3};
 
 use crate::camera::{DISTORTION, Intrinsics, intrinsics_for_size, undistort_point};
@@ -40,8 +42,8 @@ static CAT: LazyLock<gst::DebugCategory> = LazyLock::new(|| {
 
 // Backend constants.
 const PITCH_TRIM_DEG: f64 = 15.0;
-const AIM_ALPHA_PER_TICK: f64 = 0.15;
-const TICK_S: f64 = 0.02;
+const AIM_ALPHA: f64 = 0.15;
+const TICK: gst::ClockTime = gst::ClockTime::from_mseconds(20);
 const LOST_TIMEOUT: gst::ClockTime = gst::ClockTime::from_seconds(2);
 const INIT_ANTENNAS: [f64; 2] = [-0.1745, 0.1745];
 
@@ -171,75 +173,98 @@ fn look_at_image_pose(u: f64, v: f64, k: &Intrinsics, world_from_head: &Pose) ->
     look_at_world_pose(ray_world)
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 struct Settings {
     image_width: u32,
     image_height: u32,
     crop_scale: f64,
 }
 
-struct State {
-    size: Option<(f64, f64)>,
-    intrinsics: Option<Intrinsics>,
-    tracker: Tracker,
-    filter: CenterFilter,
-    aim: Pose,
-    target: Option<Pose>,
-    last_seen: Option<gst::ClockTime>,
-    previous_pts: Option<gst::ClockTime>,
-}
-
-impl Default for State {
+impl Default for Settings {
     fn default() -> Self {
         Self {
-            size: None,
-            intrinsics: None,
-            tracker: Tracker::default(),
-            filter: CenterFilter::default(),
-            aim: IDENTITY,
-            target: None,
-            last_seen: None,
-            previous_pts: None,
+            image_width: 0,
+            image_height: 0,
+            crop_scale: 1.0,
         }
     }
 }
 
-impl State {
-    /// One frame of set_tracking_face then step_head_tracking.
-    fn step(&mut self, faces: &[Face], pts: gst::ClockTime, dt: f64) -> Option<()> {
-        let (w, h) = self.size?;
-        let k = self.intrinsics?;
-        let tracked = self.tracker.select(faces, w, h);
-        if tracked.is_none() && !self.tracker.has_target() {
-            self.filter.reset();
+/// Detection side: what each video frame updates.
+#[derive(Default)]
+struct Detection {
+    size: Option<(f64, f64)>,
+    intrinsics: Option<Intrinsics>,
+    tracker: Tracker,
+    filter: CenterFilter,
+    /// The latest observation not yet taken by a tick: the filtered nose
+    /// center, or None for a frame without the tracked face.
+    pending: Option<Option<[f64; 2]>>,
+    eos: bool,
+}
+
+/// Control side: what the 50 Hz tick owns.
+struct Control {
+    aim: Pose,
+    target: Option<Pose>,
+    last_seen: Option<gst::ClockTime>,
+    next_tick: u64,
+    started: bool,
+    clock_id: Option<gst::SingleShotClockId>,
+    flushing: bool,
+}
+
+impl Default for Control {
+    fn default() -> Self {
+        Self {
+            aim: IDENTITY,
+            target: None,
+            last_seen: None,
+            next_tick: 1,
+            started: false,
+            clock_id: None,
+            flushing: false,
         }
-        if let Some(face) = tracked {
-            let center = self.filter.update(face.center(w, h));
+    }
+}
+
+impl Control {
+    /// step_head_tracking at tick time `now`, with the latest observation.
+    fn step(
+        &mut self,
+        observation: Option<Option<[f64; 2]>>,
+        now: gst::ClockTime,
+        frame: Option<((f64, f64), Intrinsics)>,
+    ) -> Option<Pose> {
+        if let (Some(Some(center)), Some(((w, h), k))) = (observation, frame) {
+            // set_tracking_face
             let u = (center[0] + 1.0) * 0.5 * (w - 1.0).max(1.0);
             let v = (center[1] + 1.0) * 0.5 * (h - 1.0).max(1.0);
             let look = look_at_image_pose(u, v, &k, &self.aim);
             let [roll, pitch, yaw] = as_euler_xyz(&from_matrix(rotation(&look))?);
             let trimmed = from_euler_xyz(roll, pitch + PITCH_TRIM_DEG.to_radians(), yaw);
             self.target = Some(compose(&trimmed, [look[3], look[7], look[11]]));
-            self.last_seen = Some(pts);
+            self.last_seen = Some(now);
         }
         if self
             .last_seen
-            .is_some_and(|seen| pts.saturating_sub(seen) >= LOST_TIMEOUT)
+            .is_some_and(|seen| now.saturating_sub(seen) >= LOST_TIMEOUT)
         {
             self.target = Some(IDENTITY);
         }
         if let Some(target) = self.target {
-            let alpha = 1.0 - (1.0 - AIM_ALPHA_PER_TICK).powf(dt / TICK_S);
-            self.aim = linear_pose_interpolation(&self.aim, &target, alpha, false)?;
+            self.aim = linear_pose_interpolation(&self.aim, &target, AIM_ALPHA, false)?;
         }
-        Some(())
+        Some(self.aim)
     }
 }
 
 pub struct FaceTrack {
+    sinkpad: gst::Pad,
+    srcpad: gst::Pad,
     settings: Mutex<Settings>,
-    state: Mutex<State>,
+    detection: Mutex<Detection>,
+    control: Mutex<Control>,
     quarks: [glib::Quark; 2],
 }
 
@@ -274,21 +299,228 @@ impl FaceTrack {
         }
         faces
     }
+
+    /// The detector thread's per-frame work in face_tracking.FaceTracker.
+    fn sink_chain(
+        &self,
+        pad: &gst::Pad,
+        buffer: gst::Buffer,
+    ) -> Result<gst::FlowSuccess, gst::FlowError> {
+        gst::log!(CAT, obj = pad, "Handling buffer {:?}", buffer);
+        let faces = self.faces(&buffer);
+        let mut d = self.detection.lock().unwrap();
+        let (w, h) = d.size.ok_or(gst::FlowError::NotNegotiated)?;
+        let tracked = d.tracker.select(&faces, w, h);
+        if tracked.is_none() && !d.tracker.has_target() {
+            d.filter.reset();
+        }
+        let center = tracked.map(|face| d.filter.update(face.center(w, h)));
+        d.pending = Some(center);
+        gst::trace!(
+            CAT,
+            imp = self,
+            "{} faces, tracking {:?}",
+            faces.len(),
+            d.tracker.center
+        );
+        Ok(gst::FlowSuccess::Ok)
+    }
+
+    fn set_video_caps(&self, caps: &gst::CapsRef) -> bool {
+        let Ok(info) = gst_video::VideoInfo::from_caps(caps) else {
+            gst::error!(CAT, imp = self, "Invalid video caps {}", caps);
+            return false;
+        };
+        let settings = *self.settings.lock().unwrap();
+        let or_frame = |v: u32, frame: u32| if v == 0 { frame } else { v };
+        let w = f64::from(or_frame(settings.image_width, info.width()));
+        let h = f64::from(or_frame(settings.image_height, info.height()));
+        let k = intrinsics_for_size(settings.crop_scale, w, h);
+        gst::info!(CAT, imp = self, "Tracking on a {}x{} image: {:?}", w, h, k);
+        let mut d = self.detection.lock().unwrap();
+        d.size = Some((w, h));
+        d.intrinsics = Some(k);
+        true
+    }
+
+    fn sink_event(&self, pad: &gst::Pad, event: gst::Event) -> bool {
+        use gst::EventView;
+
+        gst::log!(CAT, obj = pad, "Handling event {:?}", event);
+        match event.view() {
+            EventView::Caps(c) => self.set_video_caps(c.caps()),
+            // The video's stream and timeline don't describe the control stream.
+            EventView::StreamStart(_) | EventView::Segment(_) => true,
+            EventView::FlushStart(_) | EventView::FlushStop(_) => true,
+            EventView::Eos(_) => {
+                // The tick task forwards it, so the pipeline ends with -e.
+                self.detection.lock().unwrap().eos = true;
+                true
+            }
+            _ => gst::Pad::event_default(pad, Some(&*self.obj()), event),
+        }
+    }
+
+    /// The control tick, on the src pad's task.
+    fn tick(&self) {
+        let obj = self.obj();
+        if self.detection.lock().unwrap().eos {
+            gst::debug!(CAT, imp = self, "Video ended, ending the control stream");
+            self.srcpad.push_event(gst::event::Eos::new());
+            let _ = self.srcpad.pause_task();
+            return;
+        }
+        let clock = obj.clock();
+        let base_time = obj.base_time();
+        let (Some(clock), Some(base_time), gst::State::Playing) =
+            (clock, base_time, obj.current_state())
+        else {
+            // Ticks only run on the pipeline clock, in PLAYING.
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            return;
+        };
+
+        let mut control = self.control.lock().unwrap();
+        if control.flushing {
+            drop(control);
+            let _ = self.srcpad.pause_task();
+            return;
+        }
+        if !control.started {
+            control.started = true;
+            drop(control);
+            let stream_id = self.srcpad.create_stream_id(&*obj, Some("targets"));
+            self.srcpad
+                .push_event(gst::event::StreamStart::new(&stream_id));
+            self.srcpad
+                .push_event(gst::event::Caps::new(&gst::Caps::new_empty_simple(
+                    TARGET_CAPS,
+                )));
+            let segment = gst::FormattedSegment::<gst::ClockTime>::new();
+            self.srcpad.push_event(gst::event::Segment::new(&segment));
+            control = self.control.lock().unwrap();
+        }
+        let now = TICK * control.next_tick;
+        let id = clock.new_single_shot_id(base_time + now);
+        control.clock_id = Some(id.clone());
+        drop(control);
+
+        let (wait, _jitter) = id.wait();
+        let mut control = self.control.lock().unwrap();
+        control.clock_id = None;
+        if wait == Err(gst::ClockError::Unscheduled) || control.flushing {
+            return;
+        }
+        let (observation, frame) = {
+            let mut d = self.detection.lock().unwrap();
+            (d.pending.take(), d.size.zip(d.intrinsics))
+        };
+        let Some(aim) = control.step(observation, now, frame) else {
+            drop(control);
+            gst::element_imp_error!(self, gst::StreamError::Failed, ["Degenerate head pose"]);
+            let _ = self.srcpad.pause_task();
+            return;
+        };
+        // Like the daemon's loop, a late tick is not replayed: resume from now.
+        let late_by = clock.time().saturating_sub(base_time).saturating_sub(now);
+        control.next_tick += 1 + late_by.nseconds() / TICK.nseconds();
+        drop(control);
+
+        let mut target = [0.0; TARGET_LEN];
+        target[..16].copy_from_slice(&aim);
+        target[17..].copy_from_slice(&INIT_ANTENNAS);
+        let mut buffer = gst::Buffer::from_mut_slice(to_bytes(&target));
+        let b = buffer.get_mut().unwrap();
+        b.set_pts(now);
+        b.set_duration(TICK);
+        if let Err(err) = self.srcpad.push(buffer) {
+            gst::debug!(CAT, imp = self, "Pausing after {:?}", err);
+            let _ = self.srcpad.pause_task();
+        }
+    }
+
+    fn src_activatemode(
+        &self,
+        pad: &gst::Pad,
+        mode: gst::PadMode,
+        active: bool,
+    ) -> Result<(), gst::LoggableError> {
+        if mode != gst::PadMode::Push {
+            return Err(gst::loggable_error!(CAT, "Push mode only"));
+        }
+        if active {
+            *self.control.lock().unwrap() = Control::default();
+            let imp = self.ref_counted();
+            pad.start_task(move || imp.tick())
+                .map_err(|_| gst::loggable_error!(CAT, "Failed to start the tick task"))
+        } else {
+            self.unschedule(true);
+            pad.stop_task()
+                .map_err(|_| gst::loggable_error!(CAT, "Failed to stop the tick task"))
+        }
+    }
+
+    fn unschedule(&self, flushing: bool) {
+        let mut control = self.control.lock().unwrap();
+        control.flushing |= flushing;
+        if let Some(id) = control.clock_id.take() {
+            id.unschedule();
+        }
+    }
+
+    fn src_query(&self, pad: &gst::Pad, query: &mut gst::QueryRef) -> bool {
+        match query.view_mut() {
+            // A live control stream: each target leaves at its own time.
+            gst::QueryViewMut::Latency(q) => {
+                q.set(true, gst::ClockTime::ZERO, gst::ClockTime::NONE);
+                true
+            }
+            _ => gst::Pad::query_default(pad, Some(&*self.obj()), query),
+        }
+    }
 }
 
 #[glib::object_subclass]
 impl ObjectSubclass for FaceTrack {
     const NAME: &'static str = "GstReachyFaceTrack";
     type Type = super::FaceTrack;
-    type ParentType = gst_base::BaseTransform;
+    type ParentType = gst::Element;
 
-    fn new() -> Self {
+    fn with_class(klass: &Self::Class) -> Self {
+        let templ = klass.pad_template("sink").unwrap();
+        let sinkpad = gst::Pad::builder_from_template(&templ)
+            .chain_function(|pad, parent, buffer| {
+                FaceTrack::catch_panic_pad_function(
+                    parent,
+                    || Err(gst::FlowError::Error),
+                    |t| t.sink_chain(pad, buffer),
+                )
+            })
+            .event_function(|pad, parent, event| {
+                FaceTrack::catch_panic_pad_function(parent, || false, |t| t.sink_event(pad, event))
+            })
+            .build();
+
+        let templ = klass.pad_template("src").unwrap();
+        let srcpad = gst::Pad::builder_from_template(&templ)
+            .activatemode_function(|pad, parent, mode, active| {
+                FaceTrack::catch_panic_pad_function(
+                    parent,
+                    || Err(gst::loggable_error!(CAT, "Panic activating src pad")),
+                    |t| t.src_activatemode(pad, mode, active),
+                )
+            })
+            .query_function(|pad, parent, query| {
+                FaceTrack::catch_panic_pad_function(parent, || false, |t| t.src_query(pad, query))
+            })
+            .build();
+
         Self {
-            settings: Mutex::new(Settings {
-                crop_scale: 1.0,
-                ..Settings::default()
-            }),
-            state: Mutex::default(),
+            sinkpad,
+            srcpad,
+            settings: Mutex::default(),
+            detection: Mutex::default(),
+            control: Mutex::default(),
             quarks: [glib::Quark::from_str("face"), glib::Quark::from_str("nose")],
         }
     }
@@ -341,6 +573,14 @@ impl ObjectImpl for FaceTrack {
             _ => unimplemented!(),
         }
     }
+
+    fn constructed(&self) {
+        self.parent_constructed();
+
+        let obj = self.obj();
+        obj.add_pad(&self.sinkpad).unwrap();
+        obj.add_pad(&self.srcpad).unwrap();
+    }
 }
 
 impl GstObjectImpl for FaceTrack {}
@@ -351,7 +591,7 @@ impl ElementImpl for FaceTrack {
             gst::subclass::ElementMetadata::new(
                 "Reachy Mini face tracking",
                 "Filter/Analyzer/Robotics",
-                "Turns face detections into head targets that look at the tracked face",
+                "Turns face detections into 50 Hz head targets that look at the tracked face",
                 "Pollen Robotics",
             )
         });
@@ -388,119 +628,22 @@ impl ElementImpl for FaceTrack {
         &self,
         transition: gst::StateChange,
     ) -> Result<gst::StateChangeSuccess, gst::StateChangeError> {
-        if transition == gst::StateChange::ReadyToPaused {
-            *self.state.lock().unwrap() = State::default();
+        gst::trace!(CAT, imp = self, "Changing state {:?}", transition);
+        match transition {
+            gst::StateChange::ReadyToPaused => {
+                *self.detection.lock().unwrap() = Detection::default()
+            }
+            // Don't leave the task blocked on a tick that PAUSED will never reach.
+            gst::StateChange::PlayingToPaused => self.unschedule(false),
+            _ => (),
         }
-        self.parent_change_state(transition)
-    }
-}
-
-impl BaseTransformImpl for FaceTrack {
-    const MODE: gst_base::subclass::BaseTransformMode =
-        gst_base::subclass::BaseTransformMode::NeverInPlace;
-    const PASSTHROUGH_ON_SAME_CAPS: bool = false;
-    const TRANSFORM_IP_ON_PASSTHROUGH: bool = false;
-
-    fn transform_caps(
-        &self,
-        direction: gst::PadDirection,
-        caps: &gst::Caps,
-        filter: Option<&gst::Caps>,
-    ) -> Option<gst::Caps> {
-        let other_caps = match direction {
-            gst::PadDirection::Sink => gst::Caps::new_empty_simple(TARGET_CAPS),
-            _ => gst::Caps::builder("video/x-raw").build(),
-        };
-        gst::debug!(
-            CAT,
-            imp = self,
-            "Transformed caps from {} to {} in direction {:?}",
-            caps,
-            other_caps,
-            direction
-        );
-        if let Some(filter) = filter {
-            Some(filter.intersect_with_mode(&other_caps, gst::CapsIntersectMode::First))
-        } else {
-            Some(other_caps)
-        }
-    }
-
-    fn transform_size(
-        &self,
-        _direction: gst::PadDirection,
-        _caps: &gst::Caps,
-        _size: usize,
-        _othercaps: &gst::Caps,
-    ) -> Option<usize> {
-        Some(TARGET_LEN * size_of::<f64>())
-    }
-
-    fn set_caps(&self, incaps: &gst::Caps, _outcaps: &gst::Caps) -> Result<(), gst::LoggableError> {
-        let info = gst_video::VideoInfo::from_caps(incaps)
-            .map_err(|_| gst::loggable_error!(CAT, "Invalid video caps {}", incaps))?;
-        let settings = *self.settings.lock().unwrap();
-        let or_frame = |v: u32, frame: u32| if v == 0 { frame } else { v };
-        let w = f64::from(or_frame(settings.image_width, info.width()));
-        let h = f64::from(or_frame(settings.image_height, info.height()));
-        let mut state = self.state.lock().unwrap();
-        state.size = Some((w, h));
-        state.intrinsics = Some(intrinsics_for_size(settings.crop_scale, w, h));
-        gst::info!(
-            CAT,
-            imp = self,
-            "Tracking on a {}x{} image: {:?}",
-            w,
-            h,
-            state.intrinsics
-        );
-        Ok(())
-    }
-
-    // The video's metas don't describe the targets.
-    fn transform_meta<'a>(
-        &self,
-        _outbuf: &mut gst::BufferRef,
-        _meta: gst::MetaRef<'a, gst::Meta>,
-        _inbuf: &'a gst::BufferRef,
-    ) -> bool {
-        false
-    }
-
-    fn transform(
-        &self,
-        inbuf: &gst::Buffer,
-        outbuf: &mut gst::BufferRef,
-    ) -> Result<gst::FlowSuccess, gst::FlowError> {
-        let Some(pts) = inbuf.pts() else {
-            gst::element_imp_error!(self, gst::StreamError::Format, ["Video frame without PTS"]);
-            return Err(gst::FlowError::Error);
-        };
-        let faces = self.faces(inbuf);
-
-        let mut state = self.state.lock().unwrap();
-        let dt = match state.previous_pts {
-            Some(previous) => pts.saturating_sub(previous),
-            None => inbuf.duration().unwrap_or(gst::ClockTime::ZERO),
-        };
-        state.previous_pts = Some(pts);
-        state
-            .step(&faces, pts, dt.nseconds() as f64 / 1e9)
-            .ok_or(gst::FlowError::NotNegotiated)?;
-        let mut target = [0.0; TARGET_LEN];
-        target[..16].copy_from_slice(&state.aim);
-        target[17..].copy_from_slice(&INIT_ANTENNAS);
-        gst::trace!(
-            CAT,
-            imp = self,
-            "{} faces, tracking {:?}",
-            faces.len(),
-            state.tracker.center
-        );
-        drop(state);
-
-        let mut map = outbuf.map_writable().map_err(|_| gst::FlowError::Error)?;
-        map.copy_from_slice(&to_bytes(&target));
-        Ok(gst::FlowSuccess::Ok)
+        let success = self.parent_change_state(transition)?;
+        // Targets only flow in PLAYING, like a live source: no preroll.
+        Ok(match transition {
+            gst::StateChange::ReadyToPaused | gst::StateChange::PlayingToPaused => {
+                gst::StateChangeSuccess::NoPreroll
+            }
+            _ => success,
+        })
     }
 }
