@@ -4,12 +4,13 @@ GStreamer elements that drive Reachy Mini's motors, to try GStreamer as the
 orchestrator of a Rust daemon. First use case: play a recorded move.
 
 ```
-filesrc location=wake-mini-up.json ! reachymoveparse ! reachyik ! reachyminisink serial-port=<motor bus port>
+filesrc location=wake-mini-up.json ! reachymoveparse ! reachyinterp ! reachyik ! reachyminisink serial-port=<motor bus port>
 ```
 
 | Element | Role |
 |---|---|
 | `reachymoveparse` | Recorded-move JSON (the HF emotions/dances libraries) in, one timestamped target buffer per frame out. The sink's clock sync paces the move. |
+| `reachyinterp` | Resamples targets onto a fixed `rate` grid (default 50 Hz, the daemon's motor write rate) with the Python player's maths: `RecordedMove.evaluate` and `linear_pose_interpolation`, ported line for line. Evens out recordings with irregular timestamps. |
 | `reachyik` | Head pose, body yaw and antennas in, the 9 motor goals out. Same IK as the daemon's default `AnalyticalKinematics`. Unreachable poses are dropped. |
 | `reachyminisink` | Writes goals to the motors. Torque on at start, after pinning goals to the present pose. On stop, ramps the P gains to 0 over `release-duration` ms (default 2000, 0 keeps torque) so the head sinks instead of dropping. |
 
@@ -44,7 +45,10 @@ run reachy-mini-gst:cross cross cargo build --release --target aarch64-unknown-l
 
 The tests need `pollen-robotics/reachy-mini-emotions-library` in the HF
 cache. They check the IK against the daemon's Python IK (reference values from
-`scripts/ik_ref.py`), timestamps, output caps and TIME segment, and dropped frames.
+`scripts/ik_ref.py`), the interpolation against `RecordedMove.evaluate`
+(`scripts/interp_ref.py`), timestamps, output caps and TIME segment, and
+dropped frames. `cargo test` doesn't refresh the plugin `.so`: run
+`cargo build` before using it with `gst-launch-1.0`.
 
 ## On the robot
 
@@ -67,7 +71,7 @@ run reachy-mini-gst:native native sh -c 'cd /build && mkdir -p dryrun && \
   GST_PLUGIN_PATH=/build/native/debug:/build/gst-plugins-rs/debug \
   GST_DEBUG_DUMP_DOT_DIR=/build/dryrun \
   GST_TRACERS="buffer-lateness(file=/build/dryrun/buffer_lateness.csv);pad-push-timings(file=/build/dryrun/pad_push_timings.csv);rusage" \
-  gst-launch-1.0 -e filesrc location=/hf/.../wake-mini-up.json ! reachymoveparse name=parse ! reachyik name=ik ! fakesink sync=true'
+  gst-launch-1.0 -e filesrc location=/hf/.../wake-mini-up.json ! reachymoveparse name=parse ! reachyinterp name=interp ! reachyik name=ik ! fakesink sync=true'
 python3 scripts/trace_summary.py target-docker/dryrun   # push timings, IK cost, lateness
 dot -Tsvg target-docker/dryrun/*PAUSED_PLAYING.dot      # pipeline graph (graphviz is in the image)
 ```

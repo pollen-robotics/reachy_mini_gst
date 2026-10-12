@@ -2,11 +2,12 @@
 
 //! GStreamer elements driving Reachy Mini's motors.
 //!
-//! `filesrc location=move.json ! reachymoveparse ! reachyik ! reachyminisink serial-port=...`
+//! `filesrc location=move.json ! reachymoveparse ! reachyinterp ! reachyik ! reachyminisink serial-port=...`
 
 use gst::glib;
 
 mod reachyik;
+mod reachyinterp;
 mod reachyminisink;
 mod reachymoveparse;
 
@@ -28,6 +29,7 @@ pub(crate) fn from_bytes(bytes: &[u8]) -> Vec<f64> {
 
 fn plugin_init(plugin: &gst::Plugin) -> Result<(), glib::BoolError> {
     reachymoveparse::register(plugin)?;
+    reachyinterp::register(plugin)?;
     reachyik::register(plugin)?;
     reachyminisink::register(plugin)
 }

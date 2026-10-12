@@ -3,8 +3,9 @@
     python3 scripts/trace_summary.py <dir with pad_push_timings.csv, buffer_lateness.csv>
 
 pad-push-timings: ts, element:pad, ptr, push duration (ns). A push out of
-parse:src returns once IK and the sink are done, a push out of ik:src once
-the sink is, so their difference per buffer is the IK cost.
+the pad feeding reachyik (interp:src, or parse:src without reachyinterp)
+returns once IK and the sink are done, a push out of ik:src once the sink
+is, so their difference per buffer is the IK cost.
 buffer-lateness: ts, element:pad, ptr, buffer clock time, pipeline clock
 time, lateness (ns, negative = early), min latency.
 """
@@ -38,10 +39,11 @@ print("Push duration (includes the sink's clock wait downstream):")
 for pad, r in sorted(push.items()):
     stats(f"  {pad}", [x[0] for x in r], 1e3, "us")
 
-parse, ik = push.get("parse:src", []), push.get("ik:src", [])
-if parse and len(parse) == len(ik):
-    print("IK cost per frame (parse:src push - ik:src push):")
-    stats("  reachyik", [p[0] - i[0] for p, i in zip(parse, ik)], 1e3, "us")
+upstream = push.get("interp:src") or push.get("parse:src", [])
+ik = push.get("ik:src", [])
+if upstream and len(upstream) == len(ik):
+    print("IK cost per frame (push into reachyik - ik:src push):")
+    stats("  reachyik", [u[0] - i[0] for u, i in zip(upstream, ik)], 1e3, "us")
 
 print("Lateness when pushed (negative = ahead of the clock):")
 for pad, r in sorted(late.items()):
