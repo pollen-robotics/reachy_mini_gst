@@ -51,3 +51,26 @@ cache. They check the IK against the daemon's Python IK (reference values from
 Stop the daemon first, it owns the motor bus. Copy the `.so` to a directory
 on `GST_PLUGIN_PATH`, then run the pipeline above. Start from the sleep pose:
 `wake-mini-up.json` begins there, so torque on doesn't snap.
+
+## Dry run (no motors)
+
+Swap the sink for `fakesink sync=true`: same elements, same clock, no serial
+port. Tracers come from a gst-plugins-rs checkout, built in the native image:
+
+```sh
+(cd ~/Dev/Rust/gst-plugins-rs && docker run --rm --user "$(id -u):$(id -g)" \
+  -v "$PWD:$PWD:ro" -v "$OLDPWD/target-docker:/build" -e CARGO_HOME=/build/cargo \
+  -e CARGO_TARGET_DIR=/build/gst-plugins-rs -w "$PWD" reachy-mini-gst:native \
+  cargo build -p gst-plugin-tracers --features v1_26)
+
+run reachy-mini-gst:native native sh -c 'cd /build && mkdir -p dryrun && \
+  GST_PLUGIN_PATH=/build/native/debug:/build/gst-plugins-rs/debug \
+  GST_DEBUG_DUMP_DOT_DIR=/build/dryrun \
+  GST_TRACERS="buffer-lateness(file=/build/dryrun/buffer_lateness.csv);pad-push-timings(file=/build/dryrun/pad_push_timings.csv);rusage" \
+  gst-launch-1.0 -e filesrc location=/hf/.../wake-mini-up.json ! reachymoveparse name=parse ! reachyik name=ik ! fakesink sync=true'
+python3 scripts/trace_summary.py target-docker/dryrun   # push timings, IK cost, lateness
+dot -Tsvg target-docker/dryrun/*PAUSED_PLAYING.dot      # pipeline graph (graphviz is in the image)
+```
+
+The core `latency` tracer hangs with trixie's GStreamer 1.26.2, even on
+`audiotestsrc ! fakesink`. Leave it out.

@@ -9,7 +9,7 @@ RUN rustup component add clippy rustfmt && chmod -R a+rwX /usr/local/rustup
 FROM base AS native
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base gstreamer1.0-tools \
+      libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base gstreamer1.0-tools graphviz \
  && rm -rf /var/lib/apt/lists/*
 
 FROM base AS cross
