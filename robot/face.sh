@@ -12,7 +12,7 @@ if [ "$1" = dry ]; then
 else
   SINK="reachyminisink serial-port=/dev/ttyAMA3 sync=false"
 fi
-exec gst-launch-1.0 -e libcamerasrc ! video/x-raw,width=1280,height=720 ! videoconvertscale \
+exec gst-launch-1.0 -e libcamerasrc ! video/x-raw,width=1280,height=720 ! v4l2convert \
   ! video/x-raw,format=RGB,width=320,height=180 ! videobox bottom=-12 \
   ! queue leaky=downstream max-size-buffers=1 \
   ! onnxinference model-file=$D/face_detection_yunet_2026may_gst.onnx input-image-format=chw \
