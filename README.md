@@ -12,6 +12,8 @@ filesrc location=wake-mini-up.json ! reachymoveparse ! reachyinterp ! reachyik !
 | `reachymoveparse` | Recorded-move JSON (the HF emotions/dances libraries) in, one timestamped target buffer per frame out. The sink's clock sync paces the move. |
 | `reachygoto` | Source: a goto trajectory, port of the daemon's `GotoMove` (min-jerk by default, head through `linear_pose_interpolation` with yaw as a scalar). Poses are `<x, y, z (m), roll, pitch, yaw (deg)>` or 16 values. Defaults are `wake_up`'s lift: sleep pose to init pose, duration 20 ms per magic-mm. Starts from a given pose, not a measured one (no position source yet). |
 | `reachyinterp` | Resamples targets onto a fixed `rate` grid (default 50 Hz, the daemon's motor write rate) with the Python player's maths: `RecordedMove.evaluate` and `linear_pose_interpolation`, ported line for line. Evens out recordings with irregular timestamps. |
+| `yunettensordec` | YuNet output tensors (from `onnxinference`) to face boxes, with 1x1 eye and nose boxes the face CONTAINs, as analytics relation meta. Port of the daemon's `FaceDetector` decode. |
+| `reachyfacetrack` | Face detections to head targets, one per video frame: the daemon's head tracking (Tracker, center filter, `look_at_image_pose`, 15 degree pitch trim, aim easing, recenter after 2 s). Looks from the last commanded aim, not FK, until there is a position source. |
 | `reachyik` | Head pose, body yaw and antennas in, the 9 motor goals out. Same IK as the daemon's default `AnalyticalKinematics`. Unreachable poses are dropped. |
 | `reachyminisink` | Writes goals to the motors. Torque on at start, after pinning goals to the present pose. On stop, lowers each motor's output cap (Goal PWM) from its holding level to 0 over `release-duration` ms (default 5000, 0 keeps torque), then cuts torque, so the head lowers steadily instead of dropping. The release trace (joints every 20 ms) is at debug level `reachyminisink:5`. |
 
@@ -114,9 +116,16 @@ CM4). The model is used through a copy made by
 a tensor id for every output, and always feeds RGB while YuNet expects BGR,
 so the copy has ids and a channel swap at its input. On the robot it keeps up with the camera at 30 fps:
 
+Face tracking driving the head:
+
 ```sh
 libcamerasrc ! video/x-raw,width=1280,height=720 ! videoconvertscale \
   ! video/x-raw,format=RGB,width=320,height=180 ! videobox bottom=-12 \
   ! queue leaky=downstream max-size-buffers=1 \
-  ! onnxinference model-file=face_detection_yunet_2026may_gst.onnx input-image-format=chw ! ...
+  ! onnxinference model-file=face_detection_yunet_2026may_gst.onnx input-image-format=chw \
+  ! yunettensordec ! reachyfacetrack image-height=180 \
+  ! reachyik ! reachyminisink serial-port=<motor bus port> sync=false
 ```
+
+`image-height=180` tells the tracker where the camera image ends inside the
+padded 192-line frame.

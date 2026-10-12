@@ -18,11 +18,11 @@ pub const IDENTITY: Pose = [
     0.0, 0.0, 0.0, 1.0,
 ];
 
-fn rotation(p: &[f64]) -> Matrix3<f64> {
+pub fn rotation(p: &[f64]) -> Matrix3<f64> {
     Matrix3::from_fn(|r, c| p[r * 4 + c])
 }
 
-fn compose(rot: &Matrix3<f64>, pos: [f64; 3]) -> Pose {
+pub fn compose(rot: &Matrix3<f64>, pos: [f64; 3]) -> Pose {
     let mut out = IDENTITY;
     for r in 0..3 {
         for c in 0..3 {
@@ -34,7 +34,7 @@ fn compose(rot: &Matrix3<f64>, pos: [f64; 3]) -> Pose {
 }
 
 /// Rotation.from_matrix: nearest rotation (SVD), None if det <= 0.
-fn from_matrix(m: Matrix3<f64>) -> Option<Matrix3<f64>> {
+pub fn from_matrix(m: Matrix3<f64>) -> Option<Matrix3<f64>> {
     if m.determinant() <= 0.0 {
         return None;
     }
@@ -106,16 +106,23 @@ fn as_rotvec(m: &Matrix3<f64>) -> Vector3<f64> {
     }
 }
 
-/// Rotation.as_euler("xyz")[2]: the extrinsic yaw.
-fn yaw(m: &Matrix3<f64>) -> f64 {
+/// Rotation.as_euler("xyz"): extrinsic [roll, pitch, yaw], pitch in
+/// [-pi/2, pi/2], yaw pinned to 0 in gimbal lock as scipy does.
+pub fn as_euler_xyz(m: &Matrix3<f64>) -> [f64; 3] {
     let sin_beta = (-m[(2, 0)]).clamp(-1.0, 1.0);
+    let beta = sin_beta.asin();
     let cos_beta = (1.0 - sin_beta * sin_beta).max(0.0).sqrt();
-    // Gimbal lock pins yaw to 0, as scipy does.
     if cos_beta > 1e-7 {
-        m[(1, 0)].atan2(m[(0, 0)])
+        [m[(2, 1)].atan2(m[(2, 2)]), beta, m[(1, 0)].atan2(m[(0, 0)])]
+    } else if sin_beta > 0.0 {
+        [m[(0, 1)].atan2(m[(1, 1)]), beta, 0.0]
     } else {
-        0.0
+        [(-m[(0, 1)]).atan2(m[(1, 1)]), beta, 0.0]
     }
+}
+
+fn yaw(m: &Matrix3<f64>) -> f64 {
+    as_euler_xyz(m)[2]
 }
 
 fn rot_x(a: f64) -> Matrix3<f64> {
@@ -133,14 +140,45 @@ fn rot_z(a: f64) -> Matrix3<f64> {
     Matrix3::new(c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0)
 }
 
+/// Rotation.from_euler("xyz", [roll, pitch, yaw]) in radians: extrinsic,
+/// so Rz(yaw) Ry(pitch) Rx(roll).
+pub fn from_euler_xyz(roll: f64, pitch: f64, yaw: f64) -> Matrix3<f64> {
+    let mut m = Matrix3::identity();
+    m = rot_x(roll) * m;
+    m = rot_y(pitch) * m;
+    rot_z(yaw) * m
+}
+
 /// utils.create_head_pose with metres and degrees (its defaults).
 pub fn create_head_pose(x: f64, y: f64, z: f64, roll: f64, pitch: f64, yaw: f64) -> Pose {
-    // Extrinsic "xyz": Rz(yaw) Ry(pitch) Rx(roll), each applied on the left.
-    let mut m = Matrix3::identity();
-    m = rot_x(roll.to_radians()) * m;
-    m = rot_y(pitch.to_radians()) * m;
-    m = rot_z(yaw.to_radians()) * m;
+    let m = from_euler_xyz(roll.to_radians(), pitch.to_radians(), yaw.to_radians());
     compose(&m, [x, y, z])
+}
+
+/// vision.look_at.look_at_world_pose: a pose at the origin whose +X axis
+/// points at `target`.
+pub fn look_at_world_pose(target: Vector3<f64>) -> Pose {
+    let norm = target.norm();
+    if norm < 1e-12 {
+        return IDENTITY;
+    }
+    let direction = target / norm;
+    let straight = Vector3::x();
+    let axis = straight.cross(&direction);
+    let axis_norm = axis.norm();
+    let rot = if axis_norm < 1e-8 {
+        if straight.dot(&direction) > 0.0 {
+            Matrix3::identity()
+        } else {
+            // Opposite: half a turn about an axis perpendicular to +X.
+            let perp = straight.cross(&Vector3::z()).normalize();
+            from_rotvec(std::f64::consts::PI * perp)
+        }
+    } else {
+        let angle = straight.dot(&direction).clamp(-1.0, 1.0).acos();
+        from_rotvec(angle * axis / axis_norm)
+    };
+    compose(&rot, [0.0; 3])
 }
 
 /// utils.interpolation.linear_pose_interpolation. None on a degenerate rotation.

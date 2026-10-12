@@ -6,7 +6,9 @@
 
 use gst::glib;
 
+mod camera;
 mod pose;
+mod reachyfacetrack;
 mod reachygoto;
 mod reachyik;
 mod reachyinterp;
@@ -36,7 +38,8 @@ fn plugin_init(plugin: &gst::Plugin) -> Result<(), glib::BoolError> {
     reachyinterp::register(plugin)?;
     reachyik::register(plugin)?;
     reachyminisink::register(plugin)?;
-    yunettensordec::register(plugin)
+    yunettensordec::register(plugin)?;
+    reachyfacetrack::register(plugin)
 }
 
 gst::plugin_define!(
