@@ -109,13 +109,14 @@ The core `latency` tracer hangs with trixie's GStreamer 1.26.2, even on
 
 `onnxinference` from Debian's `gstreamer1.0-plugins-bad` runs YuNet, through
 the ONNX Runtime shim in `robot/ort-shim` (Debian's library crashes on the
-CM4). In 1.26 it needs a tensor id for every model output, so the model is
-used through a copy made by `scripts/yunet_tensor_ids.py` (needs
-`python3-onnx`). On the robot it keeps up with the camera at 30 fps:
+CM4). The model is used through a copy made by
+`scripts/yunet_gst_model.py` (needs `python3-onnx`): onnxinference 1.26 needs
+a tensor id for every output, and always feeds RGB while YuNet expects BGR,
+so the copy has ids and a channel swap at its input. On the robot it keeps up with the camera at 30 fps:
 
 ```sh
 libcamerasrc ! video/x-raw,width=1280,height=720 ! videoconvertscale \
-  ! video/x-raw,format=BGR,width=320,height=180 ! videobox bottom=-12 \
+  ! video/x-raw,format=RGB,width=320,height=180 ! videobox bottom=-12 \
   ! queue leaky=downstream max-size-buffers=1 \
   ! onnxinference model-file=face_detection_yunet_2026may_gst.onnx input-image-format=chw ! ...
 ```

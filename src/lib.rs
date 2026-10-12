@@ -12,6 +12,7 @@ mod reachyik;
 mod reachyinterp;
 mod reachyminisink;
 mod reachymoveparse;
+mod yunettensordec;
 
 /// Head pose (4x4 row-major), body yaw, antennas [right, left]: 19 f64 LE.
 pub const TARGET_CAPS: &str = "application/x-reachy-target";
@@ -34,7 +35,8 @@ fn plugin_init(plugin: &gst::Plugin) -> Result<(), glib::BoolError> {
     reachygoto::register(plugin)?;
     reachyinterp::register(plugin)?;
     reachyik::register(plugin)?;
-    reachyminisink::register(plugin)
+    reachyminisink::register(plugin)?;
+    yunettensordec::register(plugin)
 }
 
 gst::plugin_define!(
