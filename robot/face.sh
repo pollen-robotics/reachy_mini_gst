@@ -3,6 +3,8 @@
 #   face.sh       drive the head
 #   face.sh dry   stop at reachyik, no motors
 #   SKIP_WAKE=1 face.sh  don't stand up first (head already at the init pose)
+#   DOT=10 face.sh  snapshot the running pipeline's graph after 10 s of
+#                   tracking, into /tmp/reachy_gst/dot (pipeline-snapshot tracer)
 #   TRIM=25 face.sh  pitch trim in degrees (default 15, #1399; higher looks lower)
 #   FACETRACK="camera-matrix=..." face.sh  extra reachyfacetrack properties
 #   POSE=commanded face.sh  project faces from the commanded aim, not the
@@ -28,6 +30,12 @@ if [ "$1" != dry ] && [ -z "$SKIP_WAKE" ]; then
   echo "Standing up"
   gst-launch-1.0 -q -e filesrc location=$D/wake_up.json ! reachymoveparse ! reachyinterp ! reachyik \
     ! reachyminisink serial-port=$PORT release-duration=0 > $D/wake.out 2>&1 || { cat $D/wake.out; exit 1; }
+fi
+if [ -n "$DOT" ]; then
+  rm -rf $D/dot && mkdir -p $D/dot
+  export GST_PLUGIN_PATH=$D:$D/tracers GST_TRACERS="pipeline-snapshot(dot-dir=$D/dot,dot-ts=false)"
+  # exec keeps this PID: the signal reaches gst-launch.
+  (sleep "$DOT"; kill -USR1 $$) &
 fi
 # Measured head pose for the look-at; the sink shares the source's bus.
 if [ "${POSE:-measured}" = measured ]; then
