@@ -125,6 +125,12 @@ fn run(pipeline: &gst::Pipeline, stop_on_quit: bool) -> Result<()> {
         };
         match msg.view() {
             gst::MessageView::Eos(_) => break Ok(()),
+            // Graph with negotiated caps, if GST_DEBUG_DUMP_DOT_DIR is set.
+            gst::MessageView::StateChanged(c)
+                if c.src() == Some(pipeline.upcast_ref()) && c.current() == gst::State::Playing =>
+            {
+                pipeline.debug_to_dot_file_with_ts(gst::DebugGraphDetails::all(), pipeline.name());
+            }
             gst::MessageView::Error(e) => {
                 break Err(format!(
                     "{}: {}",
