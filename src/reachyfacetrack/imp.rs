@@ -16,9 +16,10 @@
 //!
 //! The look-at starts from the head pose when the frame was captured, as in
 //! reachy_mini #1396: frames are 50-150 ms old when a tick takes them, and
-//! the head may have turned meanwhile. Until there is FK of measured joints,
-//! that pose is the commanded aim at capture time, interpolated from a one
-//! second history of ticks; buffer PTS and tick times share the running time.
+//! the head may have turned meanwhile. That pose is the measured one from
+//! the `pose` pad (`reachyminisrc ! reachyfk`), interpolated at capture time;
+//! with nothing on that pad, the commanded aim at capture time. Both keep a
+//! one second history; buffer PTS and tick times share the running time.
 
 use std::collections::VecDeque;
 use std::sync::{LazyLock, Mutex};
@@ -36,7 +37,7 @@ use crate::pose::{
     IDENTITY, Pose, as_euler_xyz, compose, from_euler_xyz, from_matrix, linear_pose_interpolation,
     look_at_world_pose, rotation,
 };
-use crate::{TARGET_CAPS, TARGET_LEN, to_bytes};
+use crate::{TARGET_CAPS, TARGET_LEN, from_bytes, to_bytes};
 
 static CAT: LazyLock<gst::DebugCategory> = LazyLock::new(|| {
     gst::DebugCategory::new(
@@ -51,7 +52,7 @@ const PITCH_TRIM_DEG: f64 = 15.0; // reachy_mini #1399
 const AIM_ALPHA: f64 = 0.15;
 const TICK: gst::ClockTime = gst::ClockTime::from_mseconds(20);
 const LOST_TIMEOUT: gst::ClockTime = gst::ClockTime::from_seconds(2);
-// How far back commanded aims are kept to find the head pose at capture.
+// How far back head poses are kept to find the one at capture.
 const POSE_HISTORY: gst::ClockTime = gst::ClockTime::from_seconds(1);
 const INIT_ANTENNAS: [f64; 2] = [-0.1745, 0.1745];
 
@@ -256,26 +257,43 @@ impl Default for Control {
     }
 }
 
-impl Control {
-    /// The commanded aim at time `t`, interpolated between ticks; the oldest
-    /// kept if `t` is older, the latest if `t` is after the last tick.
-    fn aim_at(&self, t: gst::ClockTime) -> Option<Pose> {
-        let after = self.history.iter().position(|&(time, _)| time > t);
-        match after {
-            Some(0) => Some(self.history[0].1),
-            Some(i) => {
-                let ((t0, a), (t1, b)) = (self.history[i - 1], self.history[i]);
-                let alpha = (t - t0).nseconds() as f64 / (t1 - t0).nseconds() as f64;
-                linear_pose_interpolation(&a, &b, alpha, false)
-            }
-            None => self.history.back().map(|&(_, aim)| aim),
+/// The pose at time `t` in a (time, pose) history, interpolated between
+/// entries; the oldest if `t` is older, the latest if `t` is after the last.
+fn pose_at(history: &VecDeque<(gst::ClockTime, Pose)>, t: gst::ClockTime) -> Option<Pose> {
+    match history.iter().position(|&(time, _)| time > t) {
+        Some(0) => Some(history[0].1),
+        Some(i) => {
+            let ((t0, a), (t1, b)) = (history[i - 1], history[i]);
+            let alpha = (t - t0).nseconds() as f64 / (t1 - t0).nseconds() as f64;
+            linear_pose_interpolation(&a, &b, alpha, false)
         }
+        None => history.back().map(|&(_, pose)| pose),
     }
+}
 
+/// Appends and drops what is older than POSE_HISTORY, keeping one entry
+/// older than the window to interpolate at its edge.
+fn remember(history: &mut VecDeque<(gst::ClockTime, Pose)>, t: gst::ClockTime, pose: Pose) {
+    history.push_back((t, pose));
+    while history.len() > 2 && t.saturating_sub(history[1].0) > POSE_HISTORY {
+        history.pop_front();
+    }
+}
+
+/// Measured head poses from the `pose` pad.
+#[derive(Default)]
+struct Measured {
+    segment: gst::FormattedSegment<gst::ClockTime>,
+    history: VecDeque<(gst::ClockTime, Pose)>,
+}
+
+impl Control {
     /// step_head_tracking at tick time `now`, with the latest observation.
+    /// `measured` is the measured head pose at the observation's capture, if any.
     fn step(
         &mut self,
         observation: Option<Observation>,
+        measured: Option<Pose>,
         now: gst::ClockTime,
         camera: Option<Camera>,
     ) -> Option<Pose> {
@@ -285,7 +303,10 @@ impl Control {
             // set_tracking_face, from the head pose when the frame was
             // captured, not now: the head may have turned since, and using
             // the current pose counts that turn twice (reachy_mini #1396).
-            let head = self.aim_at(captured)?;
+            let head = match measured {
+                Some(pose) => pose,
+                None => pose_at(&self.history, captured)?,
+            };
             let (w, h) = camera.size;
             let u = (center[0] + 1.0) * 0.5 * (w - 1.0).max(1.0);
             let v = (center[1] + 1.0) * 0.5 * (h - 1.0).max(1.0);
@@ -304,20 +325,18 @@ impl Control {
         if let Some(target) = self.target {
             self.aim = linear_pose_interpolation(&self.aim, &target, AIM_ALPHA, false)?;
         }
-        self.history.push_back((now, self.aim));
-        // Keep one entry older than the window, to interpolate at its edge.
-        while self.history.len() > 2 && now.saturating_sub(self.history[1].0) > POSE_HISTORY {
-            self.history.pop_front();
-        }
+        remember(&mut self.history, now, self.aim);
         Some(self.aim)
     }
 }
 
 pub struct FaceTrack {
     sinkpad: gst::Pad,
+    posepad: gst::Pad,
     srcpad: gst::Pad,
     settings: Mutex<Settings>,
     detection: Mutex<Detection>,
+    measured: Mutex<Measured>,
     control: Mutex<Control>,
     quarks: [glib::Quark; 2],
 }
@@ -379,6 +398,44 @@ impl FaceTrack {
             d.tracker.center
         );
         Ok(gst::FlowSuccess::Ok)
+    }
+
+    /// Measured head poses (reachyfk's output), kept by running time.
+    fn pose_chain(&self, buffer: gst::Buffer) -> Result<gst::FlowSuccess, gst::FlowError> {
+        let map = buffer.map_readable().map_err(|_| gst::FlowError::Error)?;
+        let values = from_bytes(&map);
+        if values.len() != TARGET_LEN {
+            gst::element_imp_error!(
+                self,
+                gst::StreamError::Format,
+                [
+                    "Pose buffer holds {} values, expected {}",
+                    values.len(),
+                    TARGET_LEN
+                ]
+            );
+            return Err(gst::FlowError::Error);
+        }
+        let mut m = self.measured.lock().unwrap();
+        let Some(t) = m.segment.to_running_time(buffer.pts()) else {
+            gst::warning!(CAT, imp = self, "Pose without a running time, ignored");
+            return Ok(gst::FlowSuccess::Ok);
+        };
+        let pose: Pose = values[..16].try_into().unwrap();
+        remember(&mut m.history, t, pose);
+        Ok(gst::FlowSuccess::Ok)
+    }
+
+    /// The pose stream ends here: none of its events go downstream.
+    fn pose_event(&self, pad: &gst::Pad, event: gst::Event) -> bool {
+        gst::log!(CAT, obj = pad, "Handling event {:?}", event);
+        if let gst::EventView::Segment(e) = event.view() {
+            match e.segment().downcast_ref::<gst::ClockTime>() {
+                Some(segment) => self.measured.lock().unwrap().segment = segment.clone(),
+                None => gst::warning!(CAT, imp = self, "Pose segment not in time"),
+            }
+        }
+        true
     }
 
     fn set_video_caps(&self, caps: &gst::CapsRef) -> bool {
@@ -464,7 +521,8 @@ impl FaceTrack {
         if !control.started {
             control.started = true;
             drop(control);
-            let stream_id = self.srcpad.create_stream_id(&*obj, Some("targets"));
+            // create_stream_id wants at most one sink pad: name the stream ourselves.
+            let stream_id = format!("{}/targets", obj.path_string());
             self.srcpad
                 .push_event(gst::event::StreamStart::new(&stream_id));
             self.srcpad
@@ -490,7 +548,11 @@ impl FaceTrack {
             let mut d = self.detection.lock().unwrap();
             (d.pending.take(), d.camera.clone())
         };
-        let Some(aim) = control.step(observation, now, frame) else {
+        let measured = observation.and_then(|o| o.captured).and_then(|t| {
+            let m = self.measured.lock().unwrap();
+            pose_at(&m.history, t)
+        });
+        let Some(aim) = control.step(observation, measured, now, frame) else {
             drop(control);
             gst::element_imp_error!(self, gst::StreamError::Failed, ["Degenerate head pose"]);
             let _ = self.srcpad.pause_task();
@@ -576,6 +638,20 @@ impl ObjectSubclass for FaceTrack {
             })
             .build();
 
+        let templ = klass.pad_template("pose").unwrap();
+        let posepad = gst::Pad::builder_from_template(&templ)
+            .chain_function(|_pad, parent, buffer| {
+                FaceTrack::catch_panic_pad_function(
+                    parent,
+                    || Err(gst::FlowError::Error),
+                    |t| t.pose_chain(buffer),
+                )
+            })
+            .event_function(|pad, parent, event| {
+                FaceTrack::catch_panic_pad_function(parent, || false, |t| t.pose_event(pad, event))
+            })
+            .build();
+
         let templ = klass.pad_template("src").unwrap();
         let srcpad = gst::Pad::builder_from_template(&templ)
             .activatemode_function(|pad, parent, mode, active| {
@@ -592,9 +668,11 @@ impl ObjectSubclass for FaceTrack {
 
         Self {
             sinkpad,
+            posepad,
             srcpad,
             settings: Mutex::default(),
             detection: Mutex::default(),
+            measured: Mutex::default(),
             control: Mutex::default(),
             quarks: [glib::Quark::from_str("face"), glib::Quark::from_str("nose")],
         }
@@ -725,6 +803,7 @@ impl ObjectImpl for FaceTrack {
 
         let obj = self.obj();
         obj.add_pad(&self.sinkpad).unwrap();
+        obj.add_pad(&self.posepad).unwrap();
         obj.add_pad(&self.srcpad).unwrap();
     }
 }
@@ -764,7 +843,16 @@ impl ElementImpl for FaceTrack {
             )
             .unwrap();
 
-            vec![src_pad_template, sink_pad_template]
+            let caps = gst::Caps::new_empty_simple(TARGET_CAPS);
+            let pose_pad_template = gst::PadTemplate::new(
+                "pose",
+                gst::PadDirection::Sink,
+                gst::PadPresence::Always,
+                &caps,
+            )
+            .unwrap();
+
+            vec![src_pad_template, sink_pad_template, pose_pad_template]
         });
 
         PAD_TEMPLATES.as_ref()
@@ -777,7 +865,8 @@ impl ElementImpl for FaceTrack {
         gst::trace!(CAT, imp = self, "Changing state {:?}", transition);
         match transition {
             gst::StateChange::ReadyToPaused => {
-                *self.detection.lock().unwrap() = Detection::default()
+                *self.detection.lock().unwrap() = Detection::default();
+                *self.measured.lock().unwrap() = Measured::default();
             }
             // Don't leave the task blocked on a tick that PAUSED will never reach.
             gst::StateChange::PlayingToPaused => self.unschedule(false),

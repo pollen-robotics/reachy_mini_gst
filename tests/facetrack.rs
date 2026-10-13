@@ -43,6 +43,15 @@ fn init() {
     });
 }
 
+/// Video in on `sink`, targets out of `src`; `pose` left for the test.
+fn harness() -> (gst::Element, gst_check::Harness) {
+    let e = gst::ElementFactory::make("reachyfacetrack")
+        .build()
+        .unwrap();
+    let h = gst_check::Harness::with_element(&e, Some("sink"), Some("src"));
+    (e, h)
+}
+
 /// (nose x, nose y, size), as facetrack_ref.py's face().
 type ScriptedFace = (i32, i32, i32);
 
@@ -89,7 +98,7 @@ fn frame(k: u64, faces: &[ScriptedFace]) -> gst::Buffer {
 #[test]
 fn ticks_at_50hz_like_python_head_tracking() {
     init();
-    let mut h = gst_check::Harness::new_parse("reachyfacetrack");
+    let (_e, mut h) = harness();
     h.use_testclock();
     h.set_src_caps_str("video/x-raw,format=GRAY8,width=320,height=180,framerate=30/1");
     h.play();
@@ -131,7 +140,7 @@ fn ticks_at_50hz_like_python_head_tracking() {
 #[test]
 fn keeps_ticking_without_frames() {
     init();
-    let mut h = gst_check::Harness::new_parse("reachyfacetrack");
+    let (_e, mut h) = harness();
     h.use_testclock();
     h.set_src_caps_str("video/x-raw,format=GRAY8,width=320,height=180,framerate=30/1");
     h.play();
@@ -168,4 +177,61 @@ fn calibration_properties() {
     // A K that isn't 3x3 is ignored.
     e.set_property("camera-matrix", gst::Array::new([1.0, 2.0]));
     assert_eq!(doubles("camera-matrix"), k);
+}
+
+/// facetrack_ref.py's "still face, measured identity".
+#[rustfmt::skip]
+const PYTHON_STILL: [f64; 16] = [
+    0.9988077210006828, 0.0432390149622896, -0.022661069138789642, 0.0,
+    -0.04336799030593135, 0.999045471134026, -0.005231063316085156, 0.0,
+    0.022413252469169944, 0.006207591455882359, 0.9997295193811525, 0.0,
+    0.0, 0.0, 0.0, 1.0,
+];
+
+/// With measured poses on the `pose` pad, faces are projected from them, not
+/// from the commanded aim: a head that never moves keeps the same target.
+#[test]
+fn follows_measured_pose() {
+    init();
+    let (e, mut h) = harness();
+    let mut poses = gst_check::Harness::with_element(&e, Some("pose"), None);
+    poses.set_src_caps_str("application/x-reachy-target");
+    h.use_testclock();
+    h.set_src_caps_str("video/x-raw,format=GRAY8,width=320,height=180,framerate=30/1");
+    h.play();
+
+    let mut identity = [0.0f64; 19];
+    for i in [0, 5, 10, 15] {
+        identity[i] = 1.0;
+    }
+    let bytes: Vec<u8> = identity.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let mut last = Vec::new();
+    let mut next_frame = 0;
+    for j in 1..=150u64 {
+        let mut pose = gst::Buffer::from_slice(bytes.clone());
+        pose.get_mut()
+            .unwrap()
+            .set_pts(gst::ClockTime::from_nseconds((j - 1) * TICK_NS));
+        assert_eq!(poses.push(pose), Ok(gst::FlowSuccess::Ok));
+        while next_frame * FRAME_NS + LATENCY_NS <= j * TICK_NS {
+            assert_eq!(
+                h.push(frame(next_frame, &[(166, 52, 40)])),
+                Ok(gst::FlowSuccess::Ok)
+            );
+            next_frame += 1;
+        }
+        assert!(h.crank_single_clock_wait().is_ok());
+        let buf = h.pull().expect("target");
+        let map = buf.map_readable().unwrap();
+        last = map
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| f64::from_le_bytes(*c))
+            .collect();
+    }
+    // 0.85^140 of the way left: the aim sits on the target.
+    for (i, (a, b)) in last.iter().zip(PYTHON_STILL).enumerate() {
+        assert!((a - b).abs() < 1e-6, "value {i}: {a} != {b}");
+    }
 }

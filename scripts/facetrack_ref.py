@@ -127,3 +127,11 @@ for j in range(1, 236):
         history.pop(0)
     if j in show:
         print(f"({j}, {[*aim.flatten().tolist(), 0.0, *ANTENNAS]}),")
+
+# tests/facetrack.rs follows_measured_pose: a still face at (166, 52) and a
+# head that never moves (the pose pad keeps reporting identity). Every frame
+# is then projected from identity, so the aim settles on that one target.
+still = look_at_image_pose(u=166.0, v=52.0, K=K, D=D, T_world_head=np.eye(4), T_head_cam=T_HEAD_CAM)
+roll, pitch, yaw = R.from_matrix(still[:3, :3]).as_euler("xyz")
+still[:3, :3] = R.from_euler("xyz", [roll, pitch + TRIM, yaw]).as_matrix()
+print(f"still face, measured identity: {still.flatten().tolist()}")
