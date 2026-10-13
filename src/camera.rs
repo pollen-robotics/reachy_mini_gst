@@ -1,22 +1,49 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Reachy Mini camera model, ported from reachy_mini's `media/camera_constants.py`
-//! (ReachyMiniLiteCamSpecs, which the Wireless inherits) and `media/camera_utils.py`.
+//! (CameraSpecs: K, D) and `media/camera_utils.py` (intrinsics_for_size,
+//! undistort_points). The defaults are ReachyMiniWirelessCamSpecs, which
+//! inherits ReachyMiniLiteCamSpecs' calibration.
 
-/// Full-sensor calibration: fx, fy, cx, cy at CALIBRATION_SIZE.
-const FX: f64 = 2001.8076426486707;
-const FY: f64 = 2003.0778885944105;
-const CX: f64 = 1905.876059826701;
-const CY: f64 = 1328.3239717935594;
-const CALIBRATION_SIZE: (f64, f64) = (3840.0, 2592.0);
-
-/// OpenCV rational + thin prism model: k1, k2, p1, p2, k3, k4, k5, k6, s1..s4.
+/// CameraSpecs.K, row-major, at CALIBRATION_SIZE.
 #[rustfmt::skip]
-pub const DISTORTION: [f64; 12] = [
+pub const WIRELESS_K: [f64; 9] = [
+    2001.8076426486707, 0.0, 1905.876059826701,
+    0.0, 2003.0778885944105, 1328.3239717935594,
+    0.0, 0.0, 1.0,
+];
+
+/// CameraSpecs.D, OpenCV rational + thin prism model: k1, k2, p1, p2, k3, k4,
+/// k5, k6, s1..s4. Any OpenCV length works (0, 4, 5, 8, 12, 14).
+#[rustfmt::skip]
+pub const WIRELESS_D: [f64; 12] = [
     -1.4652320301298614, 0.6542714131667414, 0.012147809271745049, -0.002677286460143648,
     0.3035939941825349, -1.4300809080461876, 0.570024082887235, 0.3567299243352951,
     0.003057363348400015, 0.0003357614008682464, -0.009897126394310923, -0.002050919484589521,
 ];
+
+/// camera_utils._CALIBRATION_SIZE: the full sensor K was calibrated at.
+pub const CALIBRATION_SIZE: (u32, u32) = (3840, 2592);
+
+/// A camera's calibration, as CameraSpecs holds it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Calibration {
+    /// 3x3 intrinsic matrix, row-major, at `size`.
+    pub k: [f64; 9],
+    pub distortion: Vec<f64>,
+    /// The image size `k` refers to.
+    pub size: (u32, u32),
+}
+
+impl Default for Calibration {
+    fn default() -> Self {
+        Self {
+            k: WIRELESS_K,
+            distortion: WIRELESS_D.to_vec(),
+            size: CALIBRATION_SIZE,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Intrinsics {
@@ -26,16 +53,26 @@ pub struct Intrinsics {
     pub cy: f64,
 }
 
-/// camera_utils.intrinsics_for_size for the Reachy Mini calibration: always
-/// rescaled, since its principal point lies beyond any streamed frame.
-pub fn intrinsics_for_size(crop_scale: f64, width: f64, height: f64) -> Intrinsics {
-    // scale_intrinsics
-    let (orig_w, orig_h) = CALIBRATION_SIZE;
-    Intrinsics {
-        fx: FX * (width / orig_w) * crop_scale,
-        fy: FY * (height / orig_h) * crop_scale,
-        cx: (CX / orig_w) * width,
-        cy: (CY / orig_h) * height,
+/// camera_utils.intrinsics_for_size: `k` rescaled to the frame (scale_intrinsics)
+/// unless it already matches it, i.e. no crop and a principal point inside.
+pub fn intrinsics_for_size(
+    cal: &Calibration,
+    crop_scale: f64,
+    width: f64,
+    height: f64,
+) -> Intrinsics {
+    let k = &cal.k;
+    let (fx, fy, cx, cy) = (k[0], k[4], k[2], k[5]);
+    if crop_scale != 1.0 || cx > width || cy > height {
+        let (orig_w, orig_h) = (f64::from(cal.size.0), f64::from(cal.size.1));
+        Intrinsics {
+            fx: fx * (width / orig_w) * crop_scale,
+            fy: fy * (height / orig_h) * crop_scale,
+            cx: (cx / orig_w) * width,
+            cy: (cy / orig_h) * height,
+        }
+    } else {
+        Intrinsics { fx, fy, cx, cy }
     }
 }
 

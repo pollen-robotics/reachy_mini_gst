@@ -29,7 +29,9 @@ use gst::subclass::prelude::*;
 use gst_analytics::prelude::*;
 use nalgebra::{Matrix3, Vector3};
 
-use crate::camera::{DISTORTION, Intrinsics, intrinsics_for_size, undistort_point};
+use crate::camera::{
+    CALIBRATION_SIZE, Calibration, Intrinsics, intrinsics_for_size, undistort_point,
+};
 use crate::pose::{
     IDENTITY, Pose, as_euler_xyz, compose, from_euler_xyz, from_matrix, linear_pose_interpolation,
     look_at_world_pose, rotation,
@@ -173,28 +175,39 @@ fn head_from_camera() -> Matrix3<f64> {
 }
 
 /// look_at.look_at_image_pose with the default camera mounting.
-fn look_at_image_pose(u: f64, v: f64, k: &Intrinsics, world_from_head: &Pose) -> Pose {
-    let (x, y) = undistort_point(u, v, k, &DISTORTION);
+fn look_at_image_pose(u: f64, v: f64, camera: &Camera, world_from_head: &Pose) -> Pose {
+    let (x, y) = undistort_point(u, v, &camera.k, &camera.distortion);
     let ray_world = rotation(world_from_head) * head_from_camera() * Vector3::new(x, y, 1.0);
     look_at_world_pose(ray_world)
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Settings {
+    calibration: Calibration,
     crop_scale: f64,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { crop_scale: 1.0 }
+        Self {
+            calibration: Calibration::default(),
+            crop_scale: 1.0,
+        }
     }
+}
+
+/// The camera model for the negotiated frame size.
+#[derive(Debug, Clone)]
+struct Camera {
+    size: (f64, f64),
+    k: Intrinsics,
+    distortion: Vec<f64>,
 }
 
 /// Detection side: what each video frame updates.
 #[derive(Default)]
 struct Detection {
-    size: Option<(f64, f64)>,
-    intrinsics: Option<Intrinsics>,
+    camera: Option<Camera>,
     tracker: Tracker,
     filter: CenterFilter,
     /// The video's segment, to turn frame PTS into running time.
@@ -261,18 +274,19 @@ impl Control {
         &mut self,
         observation: Option<Observation>,
         now: gst::ClockTime,
-        frame: Option<((f64, f64), Intrinsics)>,
+        camera: Option<Camera>,
     ) -> Option<Pose> {
-        if let (Some(obs), Some(((w, h), k))) = (observation, frame)
+        if let (Some(obs), Some(camera)) = (observation, camera)
             && let (Some(center), Some(captured)) = (obs.center, obs.captured)
         {
             // set_tracking_face, from the head pose when the frame was
             // captured, not now: the head may have turned since, and using
             // the current pose counts that turn twice (reachy_mini #1396).
             let head = self.aim_at(captured)?;
+            let (w, h) = camera.size;
             let u = (center[0] + 1.0) * 0.5 * (w - 1.0).max(1.0);
             let v = (center[1] + 1.0) * 0.5 * (h - 1.0).max(1.0);
-            let look = look_at_image_pose(u, v, &k, &head);
+            let look = look_at_image_pose(u, v, &camera, &head);
             let [roll, pitch, yaw] = as_euler_xyz(&from_matrix(rotation(&look))?);
             let trimmed = from_euler_xyz(roll, pitch + PITCH_TRIM_DEG.to_radians(), yaw);
             self.target = Some(compose(&trimmed, [look[3], look[7], look[11]]));
@@ -346,7 +360,7 @@ impl FaceTrack {
         gst::log!(CAT, obj = pad, "Handling buffer {:?}", buffer);
         let faces = self.faces(&buffer);
         let mut d = self.detection.lock().unwrap();
-        let (w, h) = d.size.ok_or(gst::FlowError::NotNegotiated)?;
+        let (w, h) = d.camera.as_ref().ok_or(gst::FlowError::NotNegotiated)?.size;
         let tracked = d.tracker.select(&faces, w, h);
         if tracked.is_none() && !d.tracker.has_target() {
             d.filter.reset();
@@ -369,13 +383,23 @@ impl FaceTrack {
             gst::error!(CAT, imp = self, "Invalid video caps {}", caps);
             return false;
         };
-        let settings = *self.settings.lock().unwrap();
+        let settings = self.settings.lock().unwrap().clone();
         let (w, h) = (f64::from(info.width()), f64::from(info.height()));
-        let k = intrinsics_for_size(settings.crop_scale, w, h);
-        gst::info!(CAT, imp = self, "Tracking on a {}x{} image: {:?}", w, h, k);
-        let mut d = self.detection.lock().unwrap();
-        d.size = Some((w, h));
-        d.intrinsics = Some(k);
+        let k = intrinsics_for_size(&settings.calibration, settings.crop_scale, w, h);
+        gst::info!(
+            CAT,
+            imp = self,
+            "Tracking on a {}x{} image: {:?}, D {:?}",
+            w,
+            h,
+            k,
+            settings.calibration.distortion
+        );
+        self.detection.lock().unwrap().camera = Some(Camera {
+            size: (w, h),
+            k,
+            distortion: settings.calibration.distortion,
+        });
         true
     }
 
@@ -460,7 +484,7 @@ impl FaceTrack {
         }
         let (observation, frame) = {
             let mut d = self.detection.lock().unwrap();
-            (d.pending.take(), d.size.zip(d.intrinsics))
+            (d.pending.take(), d.camera.clone())
         };
         let Some(aim) = control.step(observation, now, frame) else {
             drop(control);
@@ -576,7 +600,43 @@ impl ObjectSubclass for FaceTrack {
 impl ObjectImpl for FaceTrack {
     fn properties() -> &'static [glib::ParamSpec] {
         static PROPERTIES: LazyLock<Vec<glib::ParamSpec>> = LazyLock::new(|| {
+            let doubles = |name: &str, nick: &str, blurb: &str| {
+                gst::ParamSpecArray::builder(name)
+                    .nick(nick)
+                    .blurb(blurb)
+                    .element_spec(&glib::ParamSpecDouble::builder("value").build())
+                    .mutable_ready()
+                    .build()
+            };
             vec![
+                doubles(
+                    "camera-matrix",
+                    "Camera matrix",
+                    "CameraSpecs.K: 3x3 intrinsics, row-major, at the calibration size. Default: the Wireless's",
+                ),
+                doubles(
+                    "distortion",
+                    "Distortion",
+                    "CameraSpecs.D: OpenCV distortion coefficients, up to 14. Default: the Wireless's 12",
+                ),
+                glib::ParamSpecUInt::builder("calibration-width")
+                    .nick("Calibration width")
+                    .blurb(
+                        "Image width the camera matrix refers to (camera_utils._CALIBRATION_SIZE)",
+                    )
+                    .minimum(1)
+                    .default_value(CALIBRATION_SIZE.0)
+                    .mutable_ready()
+                    .build(),
+                glib::ParamSpecUInt::builder("calibration-height")
+                    .nick("Calibration height")
+                    .blurb(
+                        "Image height the camera matrix refers to (camera_utils._CALIBRATION_SIZE)",
+                    )
+                    .minimum(1)
+                    .default_value(CALIBRATION_SIZE.1)
+                    .mutable_ready()
+                    .build(),
                 glib::ParamSpecDouble::builder("crop-scale")
                     .nick("Crop scale")
                     .blurb(
@@ -595,7 +655,39 @@ impl ObjectImpl for FaceTrack {
 
     fn set_property(&self, _id: usize, value: &glib::Value, pspec: &glib::ParamSpec) {
         let mut settings = self.settings.lock().unwrap();
+        let doubles = || -> Vec<f64> {
+            let array: gst::Array = value.get().expect("type checked upstream");
+            array.iter().filter_map(|v| v.get::<f64>().ok()).collect()
+        };
         match pspec.name() {
+            "camera-matrix" => match doubles().try_into() {
+                Ok(k) => settings.calibration.k = k,
+                Err(v) => gst::warning!(
+                    CAT,
+                    imp = self,
+                    "camera-matrix needs 9 values, got {:?}: ignored",
+                    v
+                ),
+            },
+            "distortion" => {
+                let d = doubles();
+                if d.len() <= 14 {
+                    settings.calibration.distortion = d;
+                } else {
+                    gst::warning!(
+                        CAT,
+                        imp = self,
+                        "distortion takes at most 14 values, got {}: ignored",
+                        d.len()
+                    );
+                }
+            }
+            "calibration-width" => {
+                settings.calibration.size.0 = value.get().expect("type checked upstream")
+            }
+            "calibration-height" => {
+                settings.calibration.size.1 = value.get().expect("type checked upstream")
+            }
             "crop-scale" => settings.crop_scale = value.get().expect("type checked upstream"),
             _ => unimplemented!(),
         }
@@ -603,7 +695,12 @@ impl ObjectImpl for FaceTrack {
 
     fn property(&self, _id: usize, pspec: &glib::ParamSpec) -> glib::Value {
         let settings = self.settings.lock().unwrap();
+        let array = |v: &[f64]| gst::Array::new(v.iter().copied()).to_value();
         match pspec.name() {
+            "camera-matrix" => array(&settings.calibration.k),
+            "distortion" => array(&settings.calibration.distortion),
+            "calibration-width" => settings.calibration.size.0.to_value(),
+            "calibration-height" => settings.calibration.size.1.to_value(),
             "crop-scale" => settings.crop_scale.to_value(),
             _ => unimplemented!(),
         }

@@ -141,3 +141,31 @@ fn keeps_ticking_without_frames() {
         assert_eq!(buf.pts(), Some(gst::ClockTime::from_nseconds(j * TICK_NS)));
     }
 }
+
+#[test]
+fn calibration_properties() {
+    use gst::prelude::*;
+    init();
+    let e = gst::ElementFactory::make("reachyfacetrack")
+        .build()
+        .unwrap();
+    let doubles = |name: &str| -> Vec<f64> {
+        e.property::<gst::Array>(name)
+            .iter()
+            .map(|v| v.get::<f64>().unwrap())
+            .collect()
+    };
+    assert_eq!(doubles("camera-matrix")[0], 2001.8076426486707);
+    assert_eq!(doubles("distortion").len(), 12);
+    assert_eq!(e.property::<u32>("calibration-width"), 3840);
+
+    let k = [184.0, 0.0, 160.0, 0.0, 200.0, 90.0, 0.0, 0.0, 1.0];
+    e.set_property("camera-matrix", gst::Array::new(k));
+    e.set_property("distortion", gst::Array::new([0.1, 0.01, 0.0, 0.0]));
+    assert_eq!(doubles("camera-matrix"), k);
+    assert_eq!(doubles("distortion"), [0.1, 0.01, 0.0, 0.0]);
+
+    // A K that isn't 3x3 is ignored.
+    e.set_property("camera-matrix", gst::Array::new([1.0, 2.0]));
+    assert_eq!(doubles("camera-matrix"), k);
+}
