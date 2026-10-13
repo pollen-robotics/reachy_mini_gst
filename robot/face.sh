@@ -2,6 +2,7 @@
 # Face tracking on the robot, with the plugin and model from /tmp/reachy_gst.
 #   face.sh       drive the head
 #   face.sh dry   stop at reachyik, no motors
+#   SKIP_WAKE=1 face.sh  don't stand up first (head already at the init pose)
 #   TRIM=25 face.sh  pitch trim in degrees (default 15, #1399; higher looks lower)
 #   FACETRACK="camera-matrix=..." face.sh  extra reachyfacetrack properties
 #   POSE=commanded face.sh  project faces from the commanded aim, not the
@@ -19,6 +20,14 @@ if [ "$1" = dry ]; then
   SINK="fakesink sync=false"
 else
   SINK="reachyminisink serial-port=$PORT sync=false"
+fi
+# Stand up smoothly first, like the daemon's wake_up: tracking starts at the
+# init pose, and snapping there from rest can reset the motors (torque off).
+# Torque stays on in between, and the tracking sink pins goals to it.
+if [ "$1" != dry ] && [ -z "$SKIP_WAKE" ]; then
+  echo "Standing up"
+  gst-launch-1.0 -q -e filesrc location=$D/wake_up.json ! reachymoveparse ! reachyinterp ! reachyik \
+    ! reachyminisink serial-port=$PORT release-duration=0 > $D/wake.out 2>&1 || { cat $D/wake.out; exit 1; }
 fi
 # Measured head pose for the look-at; the sink shares the source's bus.
 if [ "${POSE:-measured}" = measured ]; then
