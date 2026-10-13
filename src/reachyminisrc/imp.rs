@@ -3,7 +3,9 @@
 //! Reads the motors' present positions at a fixed rate, on the pipeline clock.
 //!
 //! Live source: each buffer is stamped with the running time of its read
-//! (the middle of the bus transaction). Shares the serial connection with a
+//! (the middle of the bus transaction), and leaves once the read is over:
+//! that delay is the latency it reports, at least READ_LATENCY, raised (with
+//! a LATENCY message) if a read ever takes longer. Shares the serial connection with a
 //! reachyminisink on the same port through the pipeline's context; alone, it
 //! opens the port itself and only reads, torque is left as it is.
 
@@ -28,6 +30,9 @@ static CAT: LazyLock<gst::DebugCategory> = LazyLock::new(|| {
 });
 
 const DEFAULT_RATE: u32 = 50;
+// From a buffer's PTS to its push: half a sync read of the 9 motors, about
+// 1 ms on the robot; 2 ms is an upper bound.
+const READ_LATENCY: gst::ClockTime = gst::ClockTime::from_mseconds(2);
 
 #[derive(Debug, Clone)]
 struct Settings {
@@ -63,6 +68,14 @@ pub struct Src {
     /// The bus from the pipeline's context, shared with reachyminisink.
     bus: Mutex<Option<MotorBus>>,
     clock_wait: Mutex<ClockWait>,
+    /// Longest PTS-to-push delay seen beyond READ_LATENCY, 0 if none.
+    latency: Mutex<gst::ClockTime>,
+}
+
+impl Src {
+    fn latency(&self) -> gst::ClockTime {
+        (*self.latency.lock().unwrap()).max(READ_LATENCY)
+    }
 }
 
 impl Src {
@@ -203,6 +216,7 @@ impl BaseSrcImpl for Src {
             period: gst::ClockTime::SECOND / u64::from(settings.rate),
             next: 0,
         });
+        *self.latency.lock().unwrap() = gst::ClockTime::ZERO;
         gst::info!(CAT, imp = self, "Started at {} Hz", settings.rate);
         Ok(())
     }
@@ -211,6 +225,17 @@ impl BaseSrcImpl for Src {
         *self.state.lock().unwrap() = None;
         gst::info!(CAT, imp = self, "Stopped");
         Ok(())
+    }
+
+    fn query(&self, query: &mut gst::QueryRef) -> bool {
+        match query.view_mut() {
+            // Buffers wait for nothing once read: no maximum.
+            gst::QueryViewMut::Latency(q) => {
+                q.set(true, self.latency(), gst::ClockTime::NONE);
+                true
+            }
+            _ => BaseSrcImplExt::parent_query(self, query),
+        }
     }
 
     fn unlock(&self) -> Result<(), gst::ErrorMessage> {
@@ -241,9 +266,17 @@ impl PushSrcImpl for Src {
             };
             self.wait_until(at)?;
 
-            let before = self.running_time();
-            let read = bus.controller.lock().unwrap().read_all_positions();
-            let after = self.running_time().ok_or(gst::FlowError::Flushing)?;
+            // Timed inside the lock: waiting for the sink's write is not reading.
+            let (before, read, after) = {
+                let mut controller = bus.controller.lock().unwrap();
+                let before = self.running_time();
+                let read = controller.read_all_positions();
+                (
+                    before,
+                    read,
+                    self.running_time().ok_or(gst::FlowError::Flushing)?,
+                )
+            };
 
             // Like the daemon's loop, a late read is not replayed: resume from now.
             if let Some(state) = self.state.lock().unwrap().as_mut() {
@@ -257,6 +290,18 @@ impl PushSrcImpl for Src {
                 }
             };
             let pts = before.map_or(after, |b| b + (after - b) / 2);
+            if after - pts > self.latency() {
+                *self.latency.lock().unwrap() = after - pts;
+                gst::info!(
+                    CAT,
+                    imp = self,
+                    "Read took longer, latency now {}",
+                    after - pts
+                );
+                let _ = self
+                    .obj()
+                    .post_message(gst::message::Latency::builder().src(&*self.obj()).build());
+            }
 
             let mut buffer = gst::Buffer::from_mut_slice(to_bytes(&positions));
             let buffer_ref = buffer.get_mut().unwrap();

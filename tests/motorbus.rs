@@ -47,6 +47,19 @@ fn elements_on_one_port_share_the_bus() {
     assert!(pipeline.set_state(gst::State::Paused).is_ok());
     assert!(pipeline.context("reachy-mini.motor-bus").is_some());
 
+    // Live, with at least one read of latency, no maximum.
+    let mut q = gst::query::Latency::new();
+    let src = pipeline
+        .downcast_ref::<gst::Bin>()
+        .unwrap()
+        .by_name("reachyminisrc0")
+        .unwrap();
+    assert!(src.static_pad("src").unwrap().query(&mut q));
+    assert_eq!(
+        q.result(),
+        (true, gst::ClockTime::from_mseconds(2), gst::ClockTime::NONE)
+    );
+
     // Control: another pipeline can't open the port the first one holds.
     let other =
         gst::parse::launch(&format!("reachyminisrc serial-port={port} ! fakesink")).unwrap();
