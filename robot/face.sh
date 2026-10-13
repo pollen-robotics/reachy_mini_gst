@@ -3,6 +3,7 @@
 #   face.sh       drive the head
 #   face.sh dry   stop at reachyik, no motors
 #   TRIM=25 face.sh  pitch trim in degrees (default 15, #1399; higher looks lower)
+#   FACETRACK="camera-matrix=..." face.sh  extra reachyfacetrack properties
 # Log (tracker trace, sink): /tmp/reachy_gst/face.log
 D=/tmp/reachy_gst
 export LD_LIBRARY_PATH=$D/lib GST_PLUGIN_PATH=$D GST_REGISTRY=$D/registry.bin
@@ -23,4 +24,4 @@ exec gst-launch-1.0 -e libcamerasrc ! video/x-raw,width=1280,height=720 \
   ! video/x-raw,format=RGB,width=320,height=180 \
   ! queue leaky=downstream max-size-buffers=1 \
   ! onnxinference model-file=$D/face_detection_yunet_2026may_gst.onnx input-image-format=chw \
-  ! yunettensordec ! reachyfacetrack pitch-trim=${TRIM:-15} ! reachyik ! $SINK
+  ! yunettensordec ! reachyfacetrack pitch-trim=${TRIM:-15} $FACETRACK ! reachyik ! $SINK
