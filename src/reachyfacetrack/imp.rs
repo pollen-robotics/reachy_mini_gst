@@ -47,7 +47,7 @@ static CAT: LazyLock<gst::DebugCategory> = LazyLock::new(|| {
 });
 
 // Backend constants.
-const PITCH_TRIM_DEG: f64 = 15.0;
+const PITCH_TRIM_DEG: f64 = 15.0; // reachy_mini #1399
 const AIM_ALPHA: f64 = 0.15;
 const TICK: gst::ClockTime = gst::ClockTime::from_mseconds(20);
 const LOST_TIMEOUT: gst::ClockTime = gst::ClockTime::from_seconds(2);
@@ -185,6 +185,7 @@ fn look_at_image_pose(u: f64, v: f64, camera: &Camera, world_from_head: &Pose) -
 struct Settings {
     calibration: Calibration,
     crop_scale: f64,
+    pitch_trim_deg: f64,
 }
 
 impl Default for Settings {
@@ -192,6 +193,7 @@ impl Default for Settings {
         Self {
             calibration: Calibration::default(),
             crop_scale: 1.0,
+            pitch_trim_deg: PITCH_TRIM_DEG,
         }
     }
 }
@@ -202,6 +204,7 @@ struct Camera {
     size: (f64, f64),
     k: Intrinsics,
     distortion: Vec<f64>,
+    pitch_trim: f64,
 }
 
 /// Detection side: what each video frame updates.
@@ -288,7 +291,7 @@ impl Control {
             let v = (center[1] + 1.0) * 0.5 * (h - 1.0).max(1.0);
             let look = look_at_image_pose(u, v, &camera, &head);
             let [roll, pitch, yaw] = as_euler_xyz(&from_matrix(rotation(&look))?);
-            let trimmed = from_euler_xyz(roll, pitch + PITCH_TRIM_DEG.to_radians(), yaw);
+            let trimmed = from_euler_xyz(roll, pitch + camera.pitch_trim, yaw);
             self.target = Some(compose(&trimmed, [look[3], look[7], look[11]]));
             self.last_seen = Some(now);
         }
@@ -399,6 +402,7 @@ impl FaceTrack {
             size: (w, h),
             k,
             distortion: settings.calibration.distortion,
+            pitch_trim: settings.pitch_trim_deg.to_radians(),
         });
         true
     }
@@ -647,6 +651,14 @@ impl ObjectImpl for FaceTrack {
                     .default_value(1.0)
                     .mutable_ready()
                     .build(),
+                glib::ParamSpecDouble::builder("pitch-trim")
+                    .nick("Pitch trim")
+                    .blurb("Degrees added to the look-at pitch, positive looks lower (reachy_mini #1399)")
+                    .minimum(-45.0)
+                    .maximum(45.0)
+                    .default_value(PITCH_TRIM_DEG)
+                    .mutable_ready()
+                    .build(),
             ]
         });
 
@@ -689,6 +701,7 @@ impl ObjectImpl for FaceTrack {
                 settings.calibration.size.1 = value.get().expect("type checked upstream")
             }
             "crop-scale" => settings.crop_scale = value.get().expect("type checked upstream"),
+            "pitch-trim" => settings.pitch_trim_deg = value.get().expect("type checked upstream"),
             _ => unimplemented!(),
         }
     }
@@ -702,6 +715,7 @@ impl ObjectImpl for FaceTrack {
             "calibration-width" => settings.calibration.size.0.to_value(),
             "calibration-height" => settings.calibration.size.1.to_value(),
             "crop-scale" => settings.crop_scale.to_value(),
+            "pitch-trim" => settings.pitch_trim_deg.to_value(),
             _ => unimplemented!(),
         }
     }
