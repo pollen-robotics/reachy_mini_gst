@@ -3,11 +3,13 @@
 //! Face tracking session: stand up, track faces until Ctrl-C, go to sleep.
 //!
 //!     face_tracking [--port /dev/ttyAMA3] [--model yunet_gst.onnx] [--pitch-trim 15]
+//!                   [--sounds <dir with wake_up.wav, go_sleep.wav>] [--audio-device reachymini_audio_sink]
 //!
-//! Each phase is its own pipeline, built element by element. Torque stays on between them, and each
-//! reachyminisink pins its goals to the present pose when it starts, so the
-//! head never snaps. Moves start from the measured pose (reachyminisrc !
-//! reachyfk), as the daemon's goto_target does.
+//! Each phase is its own pipeline, built element by element. Torque stays
+//! on between them, and each reachyminisink pins its goals to the present
+//! pose when it starts, so the head never snaps. Moves start from the
+//! measured pose (reachyminisrc ! reachyfk), as the daemon's goto_target
+//! does. The daemon's sounds play in the pipeline of their move, on its clock.
 
 use std::error::Error;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,6 +31,16 @@ const SLEEP_HEAD_POSE: [f64; 16] = [
 const SLEEP_ANTENNAS: [f64; 2] = [-3.05, 3.05];
 const INIT_HEAD_POSE: [f64; 6] = [0.0; 6];
 const INIT_ANTENNAS: [f64; 2] = [-0.1745, 0.1745];
+// wake_up's nod: roll 20 degrees, as <x, y, z, roll, pitch, yaw>.
+const NOD_HEAD_POSE: [f64; 6] = [0.0, 0.0, 0.0, 20.0, 0.0, 0.0];
+
+/// One goto: head (6 or 16 values), antennas, duration in s (0: wake_up's
+/// lift timing, 20 ms per magic-mm).
+struct Move<'a> {
+    head: &'a [f64],
+    antennas: [f64; 2],
+    duration: f64,
+}
 
 static QUIT: AtomicBool = AtomicBool::new(false);
 
@@ -45,6 +57,8 @@ struct Args {
     port: String,
     model: String,
     pitch_trim: f64,
+    sounds: String,
+    audio_device: String,
 }
 
 fn args() -> Result<Args> {
@@ -52,6 +66,8 @@ fn args() -> Result<Args> {
         port: "/dev/ttyAMA3".into(),
         model: "/tmp/reachy_gst/face_detection_yunet_2026may_gst.onnx".into(),
         pitch_trim: 15.0,
+        sounds: "/venvs/mini_daemon/lib/python3.12/site-packages/reachy_mini/assets".into(),
+        audio_device: "reachymini_audio_sink".into(),
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -60,6 +76,8 @@ fn args() -> Result<Args> {
             "--port" => a.port = value,
             "--model" => a.model = value,
             "--pitch-trim" => a.pitch_trim = value.parse()?,
+            "--sounds" => a.sounds = value,
+            "--audio-device" => a.audio_device = value,
             _ => return Err(format!("unknown option {flag}").into()),
         }
     }
@@ -152,30 +170,52 @@ fn measured(port: &str) -> Result<Vec<f64>> {
     pose.ok_or_else(|| "no pose read".into())
 }
 
-/// A goto from the measured pose, like the daemon's goto_target. `duration`
-/// 0 is wake_up's lift timing (20 ms per magic-mm).
-fn goto(
-    port: &str,
-    head: &[f64],
-    antennas: [f64; 2],
-    duration: f64,
-    release_ms: u32,
-) -> Result<()> {
-    let start = measured(port)?;
-    let array = |v: &[f64]| gst::Array::new(v.iter().copied());
-    let goto = make("reachygoto", "goto")
-        .property("start-head", array(&start[..16]))
-        .property("start-body-yaw", start[16])
-        .property("start-antennas", array(&start[17..]))
-        .property("head", array(head))
-        .property("antennas", array(&antennas))
-        .property("duration", duration)
-        .build()?;
+/// Gotos chained from the measured pose, like the daemon's goto_target, with
+/// an optional sound played alongside from the start. The pipeline ends when
+/// both the moves and the sound have, then the sink releases if asked.
+fn goto(a: &Args, moves: &[Move], sound: Option<&str>, release_ms: u32) -> Result<()> {
+    let measured = measured(&a.port)?;
     let ik = make("reachyik", "ik").build()?;
-    // Synced on the clock: the sink paces the move.
-    let sink = motors(port, true, release_ms)?;
-    let p = pipeline("goto", &[&goto, &ik, &sink])?;
-    gst::Element::link_many([&goto, &ik, &sink])?;
+    // Synced on the clock: the sink paces the moves.
+    let sink = motors(&a.port, true, release_ms)?;
+    let p = pipeline("goto", &[&ik, &sink])?;
+    gst::Element::link_many([&ik, &sink])?;
+
+    let array = |v: &[f64]| gst::Array::new(v.iter().copied());
+    let concat = make("concat", "moves").build()?;
+    p.add(&concat)?;
+    concat.link(&ik)?;
+    // Each move starts where the previous one ends.
+    let (mut head, mut body_yaw, mut antennas) =
+        (&measured[..16], measured[16], [measured[17], measured[18]]);
+    for (i, m) in moves.iter().enumerate() {
+        let goto = make("reachygoto", &format!("goto{i}"))
+            .property("start-head", array(head))
+            .property("start-body-yaw", body_yaw)
+            .property("start-antennas", array(&antennas))
+            .property("head", array(m.head))
+            .property("antennas", array(&m.antennas))
+            .property("duration", m.duration)
+            .build()?;
+        p.add(&goto)?;
+        goto.link(&concat)?;
+        (head, body_yaw, antennas) = (m.head, 0.0, m.antennas);
+    }
+
+    if let Some(sound) = sound {
+        let file = make("filesrc", "sound")
+            .property("location", format!("{}/{sound}", a.sounds))
+            .build()?;
+        let parse = make("wavparse", "wav").build()?;
+        let convert = make("audioconvert", "convert").build()?;
+        let resample = make("audioresample", "resample").build()?;
+        let speaker = make("alsasink", "speaker")
+            .property("device", &a.audio_device)
+            .build()?;
+        let audio = [&file, &parse, &convert, &resample, &speaker];
+        p.add_many(audio)?;
+        gst::Element::link_many(audio)?;
+    }
     run(&p, false)
 }
 
@@ -262,21 +302,41 @@ fn main() -> Result<()> {
         signal(2 /* SIGINT */, on_sigint)
     };
 
+    // wake_up: lift to the init pose, then a roll nod with its sound.
     println!("Standing up");
-    let mut result = goto(&a.port, &INIT_HEAD_POSE, INIT_ANTENNAS, 0.0, 0);
+    let init = |duration| Move {
+        head: &INIT_HEAD_POSE,
+        antennas: INIT_ANTENNAS,
+        duration,
+    };
+    let nod = Move {
+        head: &NOD_HEAD_POSE,
+        antennas: INIT_ANTENNAS,
+        duration: 0.2,
+    };
+    let mut result = goto(&a, &[init(0.0)], None, 0).and_then(|()| {
+        std::thread::sleep(Duration::from_millis(100));
+        goto(&a, &[nod, init(0.2)], Some("wake_up.wav"), 0)
+    });
     if result.is_ok() && !QUIT.load(Ordering::SeqCst) {
         println!("Tracking faces, Ctrl-C to stop");
         result = track(&a);
     }
 
-    // goto_sleep: back to init, then down onto the body, then soft release.
+    // goto_sleep: back to init, then down onto the body with its sound, then
+    // the soft release once the sound is over.
     if QUIT.load(Ordering::SeqCst) {
         println!();
     }
     println!("Going to sleep");
-    let slept = goto(&a.port, &INIT_HEAD_POSE, INIT_ANTENNAS, 1.0, 0).and_then(|()| {
+    let down = Move {
+        head: &SLEEP_HEAD_POSE,
+        antennas: SLEEP_ANTENNAS,
+        duration: 2.0,
+    };
+    let slept = goto(&a, &[init(1.0)], None, 0).and_then(|()| {
         std::thread::sleep(Duration::from_millis(200));
-        goto(&a.port, &SLEEP_HEAD_POSE, SLEEP_ANTENNAS, 2.0, 5000)
+        goto(&a, &[down], Some("go_sleep.wav"), 5000)
     });
     result.and(slept)
 }
