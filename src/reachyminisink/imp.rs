@@ -7,7 +7,7 @@
 //! the head down to zero, torque off, restore the caps, so the head lowers
 //! steadily instead of dropping.
 
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use gst::glib;
@@ -16,6 +16,7 @@ use gst::subclass::prelude::*;
 use gst_base::subclass::prelude::*;
 use reachy_mini_motor_controller::ReachyMiniMotorController as Controller;
 
+use crate::motorbus::{self, Bus, MotorBus};
 use crate::{JOINTS_CAPS, JOINTS_LEN, from_bytes};
 
 static CAT: LazyLock<gst::DebugCategory> = LazyLock::new(|| {
@@ -70,7 +71,7 @@ enum State {
     #[default]
     Stopped,
     Started {
-        controller: Controller,
+        bus: Arc<Bus>,
     },
 }
 
@@ -78,6 +79,8 @@ enum State {
 pub struct Sink {
     settings: Mutex<Settings>,
     state: Mutex<State>,
+    /// The bus from the pipeline's context, shared with reachyminisrc.
+    bus: Mutex<Option<MotorBus>>,
 }
 
 impl Sink {
@@ -229,6 +232,13 @@ impl ElementImpl for Sink {
 
         PAD_TEMPLATES.as_ref()
     }
+
+    fn set_context(&self, context: &gst::Context) {
+        if let Some(bus) = motorbus::from_context(context) {
+            *self.bus.lock().unwrap() = Some(bus);
+        }
+        self.parent_set_context(context)
+    }
 }
 
 impl BaseSinkImpl for Sink {
@@ -249,7 +259,8 @@ impl BaseSinkImpl for Sink {
             )
         };
 
-        let mut controller = Controller::new(&port).map_err(|e| failed("Can't open", e))?;
+        let bus = motorbus::acquire(self.obj().upcast_ref(), &self.bus, &port)?;
+        let mut controller = bus.controller.lock().unwrap();
         // Same order as the daemon's enable_motors: no snap on torque on.
         let present = controller
             .read_all_positions()
@@ -261,7 +272,8 @@ impl BaseSinkImpl for Sink {
             .enable_torque()
             .map_err(|e| failed("Can't enable torque", e))?;
 
-        *state = State::Started { controller };
+        drop(controller);
+        *state = State::Started { bus };
         gst::info!(CAT, imp = self, "Started, torque on at {:?}", present);
 
         Ok(())
@@ -269,7 +281,7 @@ impl BaseSinkImpl for Sink {
 
     fn stop(&self) -> Result<(), gst::ErrorMessage> {
         let mut state = self.state.lock().unwrap();
-        let State::Started { mut controller } = std::mem::take(&mut *state) else {
+        let State::Started { bus } = std::mem::take(&mut *state) else {
             return Err(gst::error_msg!(
                 gst::ResourceError::Settings,
                 ["reachyminisink not started"]
@@ -279,6 +291,8 @@ impl BaseSinkImpl for Sink {
         let release_ms = self.settings.lock().unwrap().release_ms;
         if release_ms > 0 {
             gst::info!(CAT, imp = self, "Releasing torque over {} ms", release_ms);
+            // Holds the bus throughout: positions stop being read meanwhile.
+            let mut controller = bus.controller.lock().unwrap();
             if let Err(err) =
                 self.release(&mut controller, Duration::from_millis(release_ms.into()))
             {
@@ -291,8 +305,8 @@ impl BaseSinkImpl for Sink {
     }
 
     fn render(&self, buffer: &gst::Buffer) -> Result<gst::FlowSuccess, gst::FlowError> {
-        let mut state = self.state.lock().unwrap();
-        let State::Started { controller } = &mut *state else {
+        let state = self.state.lock().unwrap();
+        let State::Started { bus } = &*state else {
             gst::element_imp_error!(self, gst::CoreError::Negotiation, ["Not started yet"]);
             return Err(gst::FlowError::Error);
         };
@@ -315,7 +329,8 @@ impl BaseSinkImpl for Sink {
         })?;
 
         gst::trace!(CAT, imp = self, "Writing goals {:?}", goals);
-        controller.set_all_goal_positions(goals).map_err(|err| {
+        let result = bus.controller.lock().unwrap().set_all_goal_positions(goals);
+        result.map_err(|err| {
             gst::element_imp_error!(
                 self,
                 gst::ResourceError::Write,
