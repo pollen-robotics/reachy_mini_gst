@@ -136,3 +136,24 @@ Detection runs at 10 fps, like the daemon (its camera IPC feed is capped at
 to multiples of 32 itself, like FaceDetector, so 320x180 goes straight in.
 On the robot: targets at 50.8 Hz (max interval 20.2 ms), about half a core,
 56 ms from capture to observation.
+
+## Face tracking session
+
+`examples/face_tracking.rs` orchestrates a whole session, one pipeline per
+phase, built element by element:
+
+1. stand up: `reachygoto` from the measured pose (`reachyminisrc ! reachyfk`)
+   to the init pose, with wake_up's lift timing;
+2. track faces (the pipeline above, plus `reachyminisrc ! reachyfk` on the
+   tracker's `pose` pad) until Ctrl-C, which sends EOS;
+3. go to sleep like the daemon's `goto_sleep`: init pose in 1 s, 0.2 s pause,
+   sleep pose in 2 s, then the soft torque release.
+
+Torque stays on between phases, and each sink pins its goals to the present
+pose when it starts, so the head never snaps.
+
+```sh
+run reachy-mini-gst:cross cross cargo build --release --example face_tracking --target aarch64-unknown-linux-gnu
+# on the robot, next to the model and the ORT shim:
+robot/face_tracking.sh [--port /dev/ttyAMA3] [--model <yunet copy>] [--pitch-trim 15]
+```
