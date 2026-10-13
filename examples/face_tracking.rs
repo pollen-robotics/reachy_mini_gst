@@ -108,6 +108,8 @@ fn pipeline(name: &str, elements: &[&gst::Element]) -> Result<gst::Pipeline> {
 
 /// Plays a pipeline until EOS. On Ctrl-C, if `stop_on_quit`, sends EOS so
 /// it ends cleanly (sources first, the sink last). Errors end it too.
+/// Bus handling as reachy_mini's handle_default_bus_message: warnings logged,
+/// latency recalculated on LATENCY.
 fn run(pipeline: &gst::Pipeline, stop_on_quit: bool) -> Result<()> {
     let bus = pipeline.bus().ok_or("pipeline without a bus")?;
     pipeline.set_state(gst::State::Playing)?;
@@ -133,11 +135,23 @@ fn run(pipeline: &gst::Pipeline, stop_on_quit: bool) -> Result<()> {
             }
             gst::MessageView::Error(e) => {
                 break Err(format!(
-                    "{}: {}",
+                    "{}: {} ({:?})",
                     e.src().map(|s| s.path_string()).unwrap_or_default(),
-                    e.error()
+                    e.error(),
+                    e.debug()
                 )
                 .into());
+            }
+            gst::MessageView::Warning(w) => eprintln!(
+                "Warning from {}: {} ({:?})",
+                w.src().map(|s| s.path_string()).unwrap_or_default(),
+                w.error(),
+                w.debug()
+            ),
+            // An element's latency changed: redistribute it, or the sinks
+            // (audio and motors) stop agreeing on when to render.
+            gst::MessageView::Latency(_) => {
+                let _ = pipeline.recalculate_latency();
             }
             _ => (),
         }
