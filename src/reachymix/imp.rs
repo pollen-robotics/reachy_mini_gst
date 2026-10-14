@@ -15,8 +15,13 @@
 //! - `tracking-aim` + `tracking-weight`: the face tracker's aim, blended into
 //!   the head pose by weight;
 //! - `speech-offsets`: the wobbler's 6-DOF offset, composed on top;
-//! - `pose` pad: the measured pose, which seeds the first target (and `pin`
-//!   re-seeds it, as enable_motors pins the goals before torque on).
+//! - `pose` pad: the measured pose, the base a partial first target (body yaw
+//!   alone, say) merges into, and what `pin` sets the target to (enable_motors
+//!   pins the goals to the present pose before torque on).
+//!
+//! Nothing is emitted until something set a target: with torque just on, the
+//! goals the sink pinned stay as they are (IK of the measured pose would
+//! move the head a little).
 //!
 //! A task on the pipeline clock ticks at `rate`, like reachyfacetrack; the
 //! output never waits on an input.
@@ -69,12 +74,12 @@ impl Inputs {
         movepad.is_linked() && !self.move_eos
     }
 
-    /// The pose handed to IK this tick, or None before anything is known.
+    /// The pose handed to IK this tick, or None until a target was set.
     fn compose_target(&self, movepad: &gst::Pad) -> Option<Target> {
         let base = if self.move_running(movepad) {
-            self.move_latest.or(self.target).or(self.pose)
+            self.move_latest.or(self.target)
         } else {
-            self.target.or(self.pose)
+            self.target
         }?;
         let mut head: Pose = base[..16].try_into().unwrap();
         // update_target_head_joints_from_ik: blend the tracking aim by weight,
@@ -246,7 +251,7 @@ impl Mix {
 
         let target = self.inputs.lock().unwrap().compose_target(&self.movepad);
         let Some(target) = target else {
-            // Nothing drives the head yet (no pose, no target): no goal.
+            // Nothing drives the head yet: the sink keeps its pinned goals.
             return;
         };
         let mut buffer = gst::Buffer::from_mut_slice(to_bytes(&target));

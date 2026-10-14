@@ -160,8 +160,9 @@ fn composes_like_python() {
     }
 }
 
-/// No pose and no target: the tick emits nothing. The first pose seeds the
-/// target; `pin` re-seeds it.
+/// Until a target is set the tick emits nothing (the sink keeps its pinned
+/// goals). A partial first target merges into the measured pose; `pin` sets
+/// the target to it.
 #[test]
 fn seeds_from_the_measured_pose() {
     let (e, mut h) = harness();
@@ -170,20 +171,22 @@ fn seeds_from_the_measured_pose() {
 
     let rest = target(head_pose(0.0, 0.0, -0.01, 0.0, 10.0, 0.0), 0.0, [-3.0, 3.0]);
     push_pose(&mut h, &rest, 0);
-    assert_eq!(tick(&mut h), rest, "first pose becomes the target");
+    assert!(h.crank_single_clock_wait().is_ok());
+    assert!(h.try_pull().is_none(), "no goal before a target either");
 
-    let up = target(head_pose(0.0, 0.0, 0.0, 0.0, 0.0, 0.0), 0.0, ANTENNAS);
-    set_target(&e, &up);
-    assert_eq!(tick(&mut h), up);
-    // Partial update: one part changes, the rest is kept.
+    // A partial first target merges into the measured pose.
     e.set_property("body-yaw", 0.3f64);
-    let mut expected = up;
+    let mut expected = rest;
     expected[16] = 0.3;
     assert_eq!(
         tick(&mut h),
         expected,
-        "body-yaw alone merges into the held target"
+        "body-yaw alone merges into the pose"
     );
+
+    let up = target(head_pose(0.0, 0.0, 0.0, 0.0, 0.0, 0.0), 0.0, ANTENNAS);
+    set_target(&e, &up);
+    assert_eq!(tick(&mut h), up);
 
     e.set_property("pin", true);
     assert_eq!(tick(&mut h), rest, "pin takes the measured pose");
