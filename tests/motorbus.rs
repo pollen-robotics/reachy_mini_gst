@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The motor pipeline on a mock bus (tests/common): the sink's goals are the
+//! The motor pipeline on the mock bus (src/mockbus.rs): the sink's goals are the
 //! IK of the mixer's target, the sink's mode drives torque, the source
 //! reports faulty motors and a dead bus.
 
-mod common;
-
 use std::time::{Duration, Instant};
 
-use common::{Bus, HARDWARE_ERROR_STATUS, IDS, TORQUE_ENABLE};
 use gst::prelude::*;
+use gstreachymini::mockbus::{self, Bus, HARDWARE_ERROR_STATUS, IDS, TORQUE_ENABLE};
 
 fn init() {
     use std::sync::Once;
@@ -166,7 +164,7 @@ fn goals_follow_the_target() {
     }
     std::thread::sleep(Duration::from_millis(200));
     let goals = bus.motors.lock().unwrap().goals();
-    for (g, s) in goals.iter().zip(common::SLEEP_JOINTS) {
+    for (g, s) in goals.iter().zip(mockbus::SLEEP_JOINTS) {
         // Goals are quantized to the motors' 2 pi / 4096 steps.
         assert!(
             (g - s).abs() < 5e-3,

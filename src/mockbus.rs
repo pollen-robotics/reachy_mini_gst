@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! A Reachy Mini motor bus on a pty: nine XL330s speaking Dynamixel 2.0.
+//! A Reachy Mini motor bus on a pty: nine XL330s speaking Dynamixel 2.0,
+//! for the tests and for running the daemon without a robot.
 //!
 //! Present positions echo the goals, so FK of what the sink wrote is the
-//! pose the pipeline commanded. The test can set a motor's hardware error
+//! pose the pipeline commanded. A test can set a motor's hardware error
 //! register or silence the whole bus.
-
-#![allow(dead_code)]
 
 use std::ffi::{CStr, c_char};
 use std::fs::File;

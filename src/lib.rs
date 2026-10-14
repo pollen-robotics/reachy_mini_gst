@@ -8,6 +8,7 @@ use gst::glib;
 
 mod camera;
 mod kinematics;
+pub mod mockbus;
 mod motorbus;
 mod pose;
 mod reachyfacetrack;
