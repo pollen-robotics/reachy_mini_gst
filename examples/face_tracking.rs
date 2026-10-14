@@ -92,11 +92,10 @@ fn capsfilter(name: &str, caps: gst::Caps) -> Result<gst::Element> {
     Ok(make("capsfilter", name).property("caps", caps).build()?)
 }
 
-fn motors(port: &str, sync: bool, release_ms: u32) -> Result<gst::Element> {
+fn motors(port: &str, sync: bool) -> Result<gst::Element> {
     Ok(make("reachyminisink", "motors")
         .property("serial-port", port)
         .property("sync", sync)
-        .property("release-duration", release_ms)
         .build()?)
 }
 
@@ -108,9 +107,10 @@ fn pipeline(name: &str, elements: &[&gst::Element]) -> Result<gst::Pipeline> {
 
 /// Plays a pipeline until EOS. On Ctrl-C, if `stop_on_quit`, sends EOS so
 /// it ends cleanly (sources first, the sink last). Errors end it too.
+/// `before_stop` runs after the end, before the pipeline goes to NULL.
 /// Bus handling as reachy_mini's handle_default_bus_message: warnings logged,
 /// latency recalculated on LATENCY.
-fn run(pipeline: &gst::Pipeline, stop_on_quit: bool) -> Result<()> {
+fn run(pipeline: &gst::Pipeline, stop_on_quit: bool, before_stop: impl FnOnce()) -> Result<()> {
     let bus = pipeline.bus().ok_or("pipeline without a bus")?;
     pipeline.set_state(gst::State::Playing)?;
     let mut eos_sent: Option<Instant> = None;
@@ -156,6 +156,7 @@ fn run(pipeline: &gst::Pipeline, stop_on_quit: bool) -> Result<()> {
             _ => (),
         }
     };
+    before_stop();
     pipeline.set_state(gst::State::Null)?;
     result
 }
@@ -185,19 +186,20 @@ fn measured(port: &str) -> Result<Vec<f64>> {
         }
         gst::PadProbeReturn::Ok
     });
-    run(&p, false)?;
+    run(&p, false, || {})?;
     let pose = pose.lock().unwrap().take();
     pose.ok_or_else(|| "no pose read".into())
 }
 
 /// Gotos chained from the measured pose, like the daemon's goto_target, with
 /// an optional sound played alongside from the start. The pipeline ends when
-/// both the moves and the sound have, then the sink releases if asked.
-fn goto(a: &Args, moves: &[Move], sound: Option<&str>, release_ms: u32) -> Result<()> {
+/// both the moves and the sound have; with `torque_off`, the motors are then
+/// disabled (goto_sleep's end).
+fn goto(a: &Args, moves: &[Move], sound: Option<&str>, torque_off: bool) -> Result<()> {
     let measured = measured(&a.port)?;
     let ik = make("reachyik", "ik").build()?;
     // Synced on the clock: the sink paces the moves.
-    let sink = motors(&a.port, true, release_ms)?;
+    let sink = motors(&a.port, true)?;
     let p = pipeline("goto", &[&ik, &sink])?;
     gst::Element::link_many([&ik, &sink])?;
 
@@ -236,7 +238,11 @@ fn goto(a: &Args, moves: &[Move], sound: Option<&str>, release_ms: u32) -> Resul
         p.add_many(audio)?;
         gst::Element::link_many(audio)?;
     }
-    run(&p, false)
+    run(&p, false, || {
+        if torque_off {
+            sink.set_property_from_str("mode", "disabled");
+        }
+    })
 }
 
 fn track(a: &Args) -> Result<()> {
@@ -291,7 +297,7 @@ fn track(a: &Args) -> Result<()> {
         .build()?;
     let ik = make("reachyik", "ik").build()?;
     // Targets leave at their tick: no clock wait in the sink.
-    let sink = motors(&a.port, false, 0)?;
+    let sink = motors(&a.port, false)?;
 
     let video = [
         &camera,
@@ -311,7 +317,7 @@ fn track(a: &Args) -> Result<()> {
     gst::Element::link_many([&positions, &fk])?;
     fk.link_pads(Some("src"), &tracker, Some("pose"))?;
     gst::Element::link_many([&tracker, &ik, &sink])?;
-    run(&p, true)
+    run(&p, true, || {})
 }
 
 fn main() -> Result<()> {
@@ -334,9 +340,9 @@ fn main() -> Result<()> {
         antennas: INIT_ANTENNAS,
         duration: 0.2,
     };
-    let mut result = goto(&a, &[init(0.0)], None, 0).and_then(|()| {
+    let mut result = goto(&a, &[init(0.0)], None, false).and_then(|()| {
         std::thread::sleep(Duration::from_millis(100));
-        goto(&a, &[nod, init(0.2)], Some("wake_up.wav"), 0)
+        goto(&a, &[nod, init(0.2)], Some("wake_up.wav"), false)
     });
     if result.is_ok() && !QUIT.load(Ordering::SeqCst) {
         println!("Tracking faces, Ctrl-C to stop");
@@ -344,7 +350,7 @@ fn main() -> Result<()> {
     }
 
     // goto_sleep: back to init, then down onto the body with its sound, then
-    // the soft release once the sound is over.
+    // torque off once the sound is over.
     if QUIT.load(Ordering::SeqCst) {
         println!();
     }
@@ -354,9 +360,9 @@ fn main() -> Result<()> {
         antennas: SLEEP_ANTENNAS,
         duration: 2.0,
     };
-    let slept = goto(&a, &[init(1.0)], None, 0).and_then(|()| {
+    let slept = goto(&a, &[init(1.0)], None, false).and_then(|()| {
         std::thread::sleep(Duration::from_millis(200));
-        goto(&a, &[down], Some("go_sleep.wav"), 5000)
+        goto(&a, &[down], Some("go_sleep.wav"), true)
     });
     result.and(slept)
 }

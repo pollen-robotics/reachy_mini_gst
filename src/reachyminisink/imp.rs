@@ -2,10 +2,12 @@
 
 //! Writes joint goals to the motors, synced on the pipeline clock.
 //!
-//! Start: pin goals to the present positions, then torque on (no snap).
-//! Stop: lower each motor's output cap (Goal PWM) from what it needs to hold
-//! the head down to zero, torque off, restore the caps, so the head lowers
-//! steadily instead of dropping.
+//! `mode` is the daemon's motor control mode: `enabled` pins the goals to the
+//! present positions and turns torque on (RobotBackend.enable_motors, so the
+//! head doesn't snap), `disabled` turns torque off and stops writing goals.
+//! Mode changes and per-motor torque changes (`set-torque-ids`) are queued by
+//! the setter and applied in `render()`, so all bus IO stays on the sink's
+//! thread; each one is reported with a `reachyminisink-mode` message.
 
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -27,43 +29,50 @@ static CAT: LazyLock<gst::DebugCategory> = LazyLock::new(|| {
     )
 });
 
-// XL330 control table. Goal PWM is in the RAM area, writable with torque on,
-// and caps the output voltage in position control too.
-const GOAL_PWM: u8 = 100;
-const PRESENT_PWM: u8 = 124;
-const RELEASE_RATE_HZ: f64 = 50.0;
-const DEFAULT_RELEASE_MS: u32 = 5000;
+// RobotBackend: more than a second without a successful bus access is fatal.
+const DEAD_TIMEOUT: Duration = Duration::from_secs(1);
 
 type Error = Box<dyn std::error::Error>;
 
-fn read_u16(c: &mut Controller, id: u8, addr: u8) -> Result<u16, Error> {
-    let bytes = c.read_raw_bytes(id, addr, 2)?;
-    let bytes: [u8; 2] = bytes
-        .get(..2)
-        .and_then(|s| s.try_into().ok())
-        .ok_or("short register read")?;
-    Ok(u16::from_le_bytes(bytes))
+/// io.protocol.MotorControlMode, minus gravity compensation (Placo only).
+#[derive(Debug, Eq, PartialEq, Hash, Clone, Copy, glib::Enum)]
+#[repr(u32)]
+#[enum_type(name = "GstReachyMotorMode")]
+pub enum Mode {
+    #[enum_value(name = "Torque on, goals written", nick = "enabled")]
+    Enabled,
+    #[enum_value(name = "Torque off, goals ignored", nick = "disabled")]
+    Disabled,
 }
 
-fn max_travel_deg(from: &[f64; 9], to: &[f64; 9]) -> f64 {
-    from.iter()
-        .zip(to)
-        .map(|(a, b)| (a - b).abs().to_degrees())
-        .fold(0.0, f64::max)
+impl Mode {
+    fn nick(self) -> &'static str {
+        match self {
+            Mode::Enabled => "enabled",
+            Mode::Disabled => "disabled",
+        }
+    }
 }
 
 struct Settings {
     serial_port: Option<String>,
-    release_ms: u32,
+    /// Mode asked for; applied in render().
+    mode: Mode,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             serial_port: None,
-            release_ms: DEFAULT_RELEASE_MS,
+            mode: Mode::Enabled,
         }
     }
+}
+
+/// Bus operations queued for the streaming thread.
+enum Op {
+    Mode(Mode),
+    Torque { names: Vec<String>, on: bool },
 }
 
 #[derive(Default)]
@@ -72,6 +81,10 @@ enum State {
     Stopped,
     Started {
         bus: Arc<Bus>,
+        /// Mode in effect on the motors.
+        applied: Mode,
+        pending: Vec<Op>,
+        last_ok: Instant,
     },
 }
 
@@ -83,73 +96,78 @@ pub struct Sink {
     bus: Mutex<Option<MotorBus>>,
 }
 
-impl Sink {
-    /// Softens the motors until the head rests, then cuts torque.
-    ///
-    /// A P-gain ramp can't do this: the head sags as 1/P and P is a small
-    /// integer near the end, so it drops in steps. Capping the output instead
-    /// (885 levels) lets gravity win gradually, and the capped motor's
-    /// back-EMF brakes the descent. Each cap starts at the PWM the motor uses
-    /// to hold the head now, so the head moves from the first step.
-    fn release(&self, c: &mut Controller, duration: Duration) -> Result<(), Error> {
-        // (id, Goal PWM to restore, holding PWM to start the ramp from)
-        let mut caps = Vec::new();
-        for id in c.get_motor_name_id().into_values() {
-            let goal = read_u16(c, id, GOAL_PWM)?;
-            let holding = (read_u16(c, id, PRESENT_PWM)? as i16).unsigned_abs();
-            caps.push((id, goal, holding.min(goal)));
-        }
-        caps.sort();
-        gst::debug!(
-            CAT,
-            imp = self,
-            "Release caps (id, goal PWM, holding PWM) {:?}",
-            caps
-        );
+/// enable_motors: goals := present positions, then torque on.
+fn enable(c: &mut Controller) -> Result<(), Error> {
+    let present = c.read_all_positions()?;
+    c.set_all_goal_positions(present)?;
+    c.enable_torque()
+}
 
-        let start = c.read_all_positions()?;
-        let (mut at_90, mut last) = (start, start);
-        let steps = (duration.as_secs_f64() * RELEASE_RATE_HZ).ceil().max(1.0) as u32;
-        let t0 = Instant::now();
-        for k in 1..=steps {
-            let x = f64::from(k) / f64::from(steps);
-            for &(id, _, holding) in &caps {
-                let cap = (f64::from(holding) * (1.0 - x)).round() as u16;
-                c.write_raw_bytes(id, GOAL_PWM, &cap.to_le_bytes())?;
-            }
-            // Positions are for the log only: a missed read must not stop the release.
-            if let Ok(p) = c.read_all_positions() {
-                last = p;
-                gst::debug!(
-                    CAT,
-                    imp = self,
-                    "Release t={:.3} s cap x{:.2} joints {:?}",
-                    t0.elapsed().as_secs_f64(),
-                    1.0 - x,
-                    p
-                );
-            }
-            if k * 10 <= steps * 9 {
-                at_90 = last;
-            }
-            // Deadline-based so bus time doesn't stretch the ramp.
-            if let Some(wait) = (t0 + duration * k / steps).checked_duration_since(Instant::now()) {
-                std::thread::sleep(wait);
-            }
+impl Sink {
+    fn queue(&self, op: Op) {
+        if let State::Started { pending, .. } = &mut *self.state.lock().unwrap() {
+            pending.push(op);
         }
-        c.disable_torque()?;
-        for &(id, goal, _) in &caps {
-            c.write_raw_bytes(id, GOAL_PWM, &goal.to_le_bytes())?;
+    }
+
+    fn report(&self, what: &str, result: &Result<(), Error>) {
+        let mut s = gst::Structure::builder("reachyminisink-mode")
+            .field("mode", what)
+            .field("ok", result.is_ok());
+        if let Err(e) = result {
+            gst::warning!(CAT, imp = self, "{} failed: {}", what, e);
+            s = s.field("error", e.to_string());
+        } else {
+            gst::info!(CAT, imp = self, "Motors: {}", what);
         }
-        // A steady release moves about a tenth of the way in its last tenth.
-        gst::info!(
-            CAT,
-            imp = self,
-            "Released: max joint travel {:.1} deg, {:.1} deg of it in the last 10%",
-            max_travel_deg(&start, &last),
-            max_travel_deg(&at_90, &last)
+        let _ = self.obj().post_message(
+            gst::message::Element::builder(s.build())
+                .src(&*self.obj())
+                .build(),
         );
-        Ok(())
+    }
+
+    /// Runs one queued op on the bus; Ok(mode) is the mode now in effect.
+    fn apply(&self, c: &mut Controller, op: Op, applied: Mode) -> Mode {
+        match op {
+            Op::Mode(mode) => {
+                let result = match mode {
+                    Mode::Enabled => enable(c),
+                    Mode::Disabled => c.disable_torque(),
+                };
+                let ok = result.is_ok();
+                self.report(mode.nick(), &result);
+                if ok { mode } else { applied }
+            }
+            Op::Torque { names, on } => {
+                let ids_by_name = c.get_motor_name_id();
+                let result = names
+                    .iter()
+                    .map(|n| {
+                        ids_by_name
+                            .get(n)
+                            .copied()
+                            .ok_or_else(|| format!("unknown motor {n}").into())
+                    })
+                    .collect::<Result<Vec<u8>, Error>>()
+                    .and_then(|ids| {
+                        if on {
+                            c.enable_torque_on_ids(&ids)
+                        } else {
+                            c.disable_torque_on_ids(&ids)
+                        }
+                    });
+                self.report(
+                    &format!(
+                        "torque {} on {}",
+                        if on { "on" } else { "off" },
+                        names.join(",")
+                    ),
+                    &result,
+                );
+                applied
+            }
+        }
     }
 }
 
@@ -169,11 +187,10 @@ impl ObjectImpl for Sink {
                     .blurb("Motor bus serial device")
                     .mutable_ready()
                     .build(),
-                glib::ParamSpecUInt::builder("release-duration")
-                    .nick("Release duration")
-                    .blurb("Soft torque release on stop, in ms. 0 keeps torque on.")
-                    .default_value(DEFAULT_RELEASE_MS)
-                    .mutable_ready()
+                glib::ParamSpecEnum::builder_with_default("mode", Mode::Enabled)
+                    .nick("Motor control mode")
+                    .blurb("enabled: goals pinned to the present pose, torque on; disabled: torque off, goals ignored. Applied on the next buffer, reported by a reachyminisink-mode message")
+                    .mutable_playing()
                     .build(),
             ]
         });
@@ -181,20 +198,48 @@ impl ObjectImpl for Sink {
         PROPERTIES.as_ref()
     }
 
+    fn signals() -> &'static [glib::subclass::Signal] {
+        static SIGNALS: LazyLock<Vec<glib::subclass::Signal>> = LazyLock::new(|| {
+            vec![
+                // set_torque with motor names (body_rotation, stewart_1..6, right_antenna, left_antenna).
+                glib::subclass::Signal::builder("set-torque-ids")
+                    .param_types([Vec::<String>::static_type(), bool::static_type()])
+                    .action()
+                    .class_handler(|args| {
+                        let sink = args[0].get::<super::Sink>().unwrap();
+                        let names = args[1].get::<Vec<String>>().unwrap();
+                        let on = args[2].get::<bool>().unwrap();
+                        sink.imp().queue(Op::Torque { names, on });
+                        None
+                    })
+                    .build(),
+            ]
+        });
+        SIGNALS.as_ref()
+    }
+
     fn set_property(&self, _id: usize, value: &glib::Value, pspec: &glib::ParamSpec) {
         let mut settings = self.settings.lock().unwrap();
         match pspec.name() {
             "serial-port" => settings.serial_port = value.get().expect("type checked upstream"),
-            "release-duration" => settings.release_ms = value.get().expect("type checked upstream"),
+            "mode" => {
+                let mode = value.get().expect("type checked upstream");
+                settings.mode = mode;
+                drop(settings);
+                self.queue(Op::Mode(mode));
+            }
             _ => unimplemented!(),
         }
     }
 
     fn property(&self, _id: usize, pspec: &glib::ParamSpec) -> glib::Value {
-        let settings = self.settings.lock().unwrap();
         match pspec.name() {
-            "serial-port" => settings.serial_port.to_value(),
-            "release-duration" => settings.release_ms.to_value(),
+            "serial-port" => self.settings.lock().unwrap().serial_port.to_value(),
+            // The mode in effect, not the one asked for.
+            "mode" => match &*self.state.lock().unwrap() {
+                State::Started { applied, .. } => applied.to_value(),
+                State::Stopped => self.settings.lock().unwrap().mode.to_value(),
+            },
             _ => unimplemented!(),
         }
     }
@@ -248,65 +293,68 @@ impl BaseSinkImpl for Sink {
             unreachable!("reachyminisink already started");
         }
 
-        let port = self.settings.lock().unwrap().serial_port.clone();
+        let (port, mode) = {
+            let s = self.settings.lock().unwrap();
+            (s.serial_port.clone(), s.mode)
+        };
         let port = port.ok_or_else(|| {
             gst::error_msg!(gst::ResourceError::Settings, ["serial-port is not set"])
         })?;
-        let failed = |what: &str, err: Error| {
+        let bus = motorbus::acquire(self.obj().upcast_ref(), &self.bus, &port)?;
+        // The initial mode is applied right away, as the daemon's startup does.
+        let result = {
+            let mut c = bus.controller.lock().unwrap();
+            match mode {
+                Mode::Enabled => enable(&mut c),
+                Mode::Disabled => Ok(()),
+            }
+        };
+        result.map_err(|e| {
             gst::error_msg!(
                 gst::ResourceError::OpenReadWrite,
-                ["{} on {}: {}", what, port, err]
+                ["Can't enable the motors on {}: {}", port, e]
             )
+        })?;
+        *state = State::Started {
+            bus,
+            applied: mode,
+            pending: Vec::new(),
+            last_ok: Instant::now(),
         };
-
-        let bus = motorbus::acquire(self.obj().upcast_ref(), &self.bus, &port)?;
-        let mut controller = bus.controller.lock().unwrap();
-        // Same order as the daemon's enable_motors: no snap on torque on.
-        let present = controller
-            .read_all_positions()
-            .map_err(|e| failed("Can't read positions", e))?;
-        controller
-            .set_all_goal_positions(present)
-            .map_err(|e| failed("Can't write goals", e))?;
-        controller
-            .enable_torque()
-            .map_err(|e| failed("Can't enable torque", e))?;
-
-        drop(controller);
-        *state = State::Started { bus };
-        gst::info!(CAT, imp = self, "Started, torque on at {:?}", present);
-
+        gst::info!(CAT, imp = self, "Started, motors {}", mode.nick());
         Ok(())
     }
 
     fn stop(&self) -> Result<(), gst::ErrorMessage> {
-        let mut state = self.state.lock().unwrap();
-        let State::Started { bus } = std::mem::take(&mut *state) else {
-            return Err(gst::error_msg!(
-                gst::ResourceError::Settings,
-                ["reachyminisink not started"]
-            ));
-        };
-
-        let release_ms = self.settings.lock().unwrap().release_ms;
-        if release_ms > 0 {
-            gst::info!(CAT, imp = self, "Releasing torque over {} ms", release_ms);
-            // Holds the bus throughout: positions stop being read meanwhile.
-            let mut controller = bus.controller.lock().unwrap();
-            if let Err(err) =
-                self.release(&mut controller, Duration::from_millis(release_ms.into()))
-            {
-                gst::warning!(CAT, imp = self, "Soft release failed: {}", err);
+        // Torque is left as it is: lowering the head is the application's
+        // job (goto_sleep). A mode set after the last buffer (torque off once
+        // a move ended) still applies here.
+        if let State::Started {
+            bus,
+            pending,
+            applied,
+            ..
+        } = &mut *self.state.lock().unwrap()
+        {
+            let mut c = bus.controller.lock().unwrap();
+            for op in pending.drain(..) {
+                *applied = self.apply(&mut c, op, *applied);
             }
         }
+        *self.state.lock().unwrap() = State::Stopped;
         gst::info!(CAT, imp = self, "Stopped");
-
         Ok(())
     }
 
     fn render(&self, buffer: &gst::Buffer) -> Result<gst::FlowSuccess, gst::FlowError> {
-        let state = self.state.lock().unwrap();
-        let State::Started { bus } = &*state else {
+        let mut state = self.state.lock().unwrap();
+        let State::Started {
+            bus,
+            applied,
+            pending,
+            last_ok,
+        } = &mut *state
+        else {
             gst::element_imp_error!(self, gst::CoreError::Negotiation, ["Not started yet"]);
             return Err(gst::FlowError::Error);
         };
@@ -328,17 +376,32 @@ impl BaseSinkImpl for Sink {
             gst::FlowError::Error
         })?;
 
+        let mut c = bus.controller.lock().unwrap();
+        for op in pending.drain(..) {
+            *applied = self.apply(&mut c, op, *applied);
+        }
+        if *applied == Mode::Disabled {
+            // RobotBackend._update writes nothing with torque off.
+            return Ok(gst::FlowSuccess::Ok);
+        }
         gst::trace!(CAT, imp = self, "Writing goals {:?}", goals);
-        let result = bus.controller.lock().unwrap().set_all_goal_positions(goals);
-        result.map_err(|err| {
-            gst::element_imp_error!(
-                self,
-                gst::ResourceError::Write,
-                ["Motor write failed: {}", err]
-            );
-            gst::FlowError::Error
-        })?;
-
+        match c.set_all_goal_positions(goals) {
+            Ok(()) => *last_ok = Instant::now(),
+            Err(err) if last_ok.elapsed() < DEAD_TIMEOUT => {
+                gst::warning!(CAT, imp = self, "Motor write failed: {}", err);
+            }
+            Err(err) => {
+                gst::element_imp_error!(
+                    self,
+                    gst::ResourceError::Write,
+                    [
+                        "No response from the robot's motors for the last second: {}",
+                        err
+                    ]
+                );
+                return Err(gst::FlowError::Error);
+            }
+        }
         Ok(gst::FlowSuccess::Ok)
     }
 }
