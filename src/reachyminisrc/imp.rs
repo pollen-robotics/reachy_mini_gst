@@ -182,7 +182,9 @@ impl Src {
             state.hw_next += 1;
             motor
         };
-        match hardware_errors(c, id) {
+        let result = hardware_errors(c, id);
+        gst::log!(CAT, imp = self, "Hardware check of {}: {:?}", name, result);
+        match result {
             Ok(errors) if errors.is_empty() => None,
             Ok(errors) => Some((name, errors)),
             Err(err) => {

@@ -5,9 +5,13 @@
 //! `mode` is the daemon's motor control mode: `enabled` pins the goals to the
 //! present positions and turns torque on (RobotBackend.enable_motors, so the
 //! head doesn't snap), `disabled` turns torque off and stops writing goals.
-//! Mode changes and per-motor torque changes (`set-torque-ids`) are queued by
-//! the setter and applied in `render()`, so all bus IO stays on the sink's
-//! thread; each one is reported with a `reachyminisink-mode` message.
+//! Mode changes and per-motor torque changes (`set-torque-ids`) go to the
+//! bus right away, from the caller's thread (the bus mutex serializes them
+//! with the streaming threads); each one is reported with a
+//! `reachyminisink-mode` message.
+//!
+//! The sink never prerolls (`async=false`): goals may only start flowing
+//! once the pipeline plays and the source reads.
 
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -15,6 +19,7 @@ use std::time::{Duration, Instant};
 use gst::glib;
 use gst::prelude::*;
 use gst::subclass::prelude::*;
+use gst_base::prelude::*;
 use gst_base::subclass::prelude::*;
 use reachy_mini_motor_controller::ReachyMiniMotorController as Controller;
 
@@ -69,7 +74,7 @@ impl Default for Settings {
     }
 }
 
-/// Bus operations queued for the streaming thread.
+/// A bus operation on the motors.
 enum Op {
     Mode(Mode),
     Torque { names: Vec<String>, on: bool },
@@ -83,7 +88,6 @@ enum State {
         bus: Arc<Bus>,
         /// Mode in effect on the motors.
         applied: Mode,
-        pending: Vec<Op>,
         last_ok: Instant,
     },
 }
@@ -104,9 +108,11 @@ fn enable(c: &mut Controller) -> Result<(), Error> {
 }
 
 impl Sink {
-    fn queue(&self, op: Op) {
-        if let State::Started { pending, .. } = &mut *self.state.lock().unwrap() {
-            pending.push(op);
+    /// Runs `op` on the bus now; before start, the mode is applied at start.
+    fn run_op(&self, op: Op) {
+        if let State::Started { bus, applied, .. } = &mut *self.state.lock().unwrap() {
+            let mut c = bus.controller.lock().unwrap();
+            *applied = self.apply(&mut c, op, *applied);
         }
     }
 
@@ -189,7 +195,7 @@ impl ObjectImpl for Sink {
                     .build(),
                 glib::ParamSpecEnum::builder_with_default("mode", Mode::Enabled)
                     .nick("Motor control mode")
-                    .blurb("enabled: goals pinned to the present pose, torque on; disabled: torque off, goals ignored. Applied on the next buffer, reported by a reachyminisink-mode message")
+                    .blurb("enabled: goals pinned to the present pose, torque on; disabled: torque off, goals ignored. Reported by a reachyminisink-mode message")
                     .mutable_playing()
                     .build(),
             ]
@@ -209,7 +215,7 @@ impl ObjectImpl for Sink {
                         let sink = args[0].get::<super::Sink>().unwrap();
                         let names = args[1].get::<Vec<String>>().unwrap();
                         let on = args[2].get::<bool>().unwrap();
-                        sink.imp().queue(Op::Torque { names, on });
+                        sink.imp().run_op(Op::Torque { names, on });
                         None
                     })
                     .build(),
@@ -226,7 +232,7 @@ impl ObjectImpl for Sink {
                 let mode = value.get().expect("type checked upstream");
                 settings.mode = mode;
                 drop(settings);
-                self.queue(Op::Mode(mode));
+                self.run_op(Op::Mode(mode));
             }
             _ => unimplemented!(),
         }
@@ -242,6 +248,13 @@ impl ObjectImpl for Sink {
             },
             _ => unimplemented!(),
         }
+    }
+
+    fn constructed(&self) {
+        self.parent_constructed();
+        // No preroll: the pipeline must reach PLAYING (and the live source
+        // read) before any goal is pushed, e.g. until the first target.
+        self.obj().set_async(false);
     }
 }
 
@@ -318,7 +331,6 @@ impl BaseSinkImpl for Sink {
         *state = State::Started {
             bus,
             applied: mode,
-            pending: Vec::new(),
             last_ok: Instant::now(),
         };
         gst::info!(CAT, imp = self, "Started, motors {}", mode.nick());
@@ -327,20 +339,7 @@ impl BaseSinkImpl for Sink {
 
     fn stop(&self) -> Result<(), gst::ErrorMessage> {
         // Torque is left as it is: lowering the head is the application's
-        // job (goto_sleep). A mode set after the last buffer (torque off once
-        // a move ended) still applies here.
-        if let State::Started {
-            bus,
-            pending,
-            applied,
-            ..
-        } = &mut *self.state.lock().unwrap()
-        {
-            let mut c = bus.controller.lock().unwrap();
-            for op in pending.drain(..) {
-                *applied = self.apply(&mut c, op, *applied);
-            }
-        }
+        // job (goto_sleep), before it stops the pipeline.
         *self.state.lock().unwrap() = State::Stopped;
         gst::info!(CAT, imp = self, "Stopped");
         Ok(())
@@ -351,7 +350,6 @@ impl BaseSinkImpl for Sink {
         let State::Started {
             bus,
             applied,
-            pending,
             last_ok,
         } = &mut *state
         else {
@@ -376,16 +374,13 @@ impl BaseSinkImpl for Sink {
             gst::FlowError::Error
         })?;
 
-        let mut c = bus.controller.lock().unwrap();
-        for op in pending.drain(..) {
-            *applied = self.apply(&mut c, op, *applied);
-        }
         if *applied == Mode::Disabled {
             // RobotBackend._update writes nothing with torque off.
             return Ok(gst::FlowSuccess::Ok);
         }
         gst::trace!(CAT, imp = self, "Writing goals {:?}", goals);
-        match c.set_all_goal_positions(goals) {
+        let result = bus.controller.lock().unwrap().set_all_goal_positions(goals);
+        match result {
             Ok(()) => *last_ok = Instant::now(),
             Err(err) if last_ok.elapsed() < DEAD_TIMEOUT => {
                 gst::warning!(CAT, imp = self, "Motor write failed: {}", err);
