@@ -18,6 +18,18 @@ pub const IDENTITY: Pose = [
     0.0, 0.0, 0.0, 1.0,
 ];
 
+// The daemon's rest poses (reachy_mini.py). INIT_HEAD_POSE is IDENTITY.
+#[rustfmt::skip]
+pub const SLEEP_HEAD_POSE: Pose = [
+    0.911, 0.004, 0.413, -0.021,
+    -0.004, 1.0, -0.001, 0.001,
+    -0.413, -0.001, 0.911, -0.044,
+    0.0, 0.0, 0.0, 1.0,
+];
+pub const SLEEP_ANTENNAS: [f64; 2] = [-3.05, 3.05];
+// About 10 degrees off vertical, where the antennas don't shake.
+pub const INIT_ANTENNAS: [f64; 2] = [-0.1745, 0.1745];
+
 pub fn rotation(p: &[f64]) -> Matrix3<f64> {
     Matrix3::from_fn(|r, c| p[r * 4 + c])
 }
@@ -208,6 +220,16 @@ pub fn linear_pose_interpolation(
 
     let pos = |i: usize| start[i] + (target[i] - start[i]) * t;
     Some(compose(&rot_interp, [pos(3), pos(7), pos(11)]))
+}
+
+/// utils.interpolation.compose_world_offset: translations add, and the
+/// offset's rotation turns the pose about its own origin in world axes.
+pub fn compose_world_offset(abs: &[f64], offset: &[f64]) -> Pose {
+    let rot = rotation(offset) * rotation(abs);
+    compose(
+        &rot,
+        [abs[3] + offset[3], abs[7] + offset[7], abs[11] + offset[11]],
+    )
 }
 
 /// distance_between_poses' third value: translation in mm + angle in degrees.

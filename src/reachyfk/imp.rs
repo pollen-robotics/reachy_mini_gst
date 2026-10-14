@@ -16,7 +16,7 @@ use nalgebra::Matrix4;
 use reachy_mini_rust_kinematics::Kinematics;
 
 use crate::kinematics::load;
-use crate::pose::{IDENTITY, Pose, as_euler_xyz, from_matrix, rotation};
+use crate::pose::{IDENTITY, Pose, SLEEP_HEAD_POSE, as_euler_xyz, from_matrix, rotation};
 use crate::{JOINTS_CAPS, JOINTS_LEN, TARGET_CAPS, TARGET_LEN, from_bytes, to_bytes};
 
 static CAT: LazyLock<gst::DebugCategory> = LazyLock::new(|| {
@@ -27,14 +27,7 @@ static CAT: LazyLock<gst::DebugCategory> = LazyLock::new(|| {
     )
 });
 
-// analytical_kinematics.SLEEP_HEAD_POSE, FK's initial guess.
-#[rustfmt::skip]
-const SLEEP_HEAD_POSE: Pose = [
-    0.911, 0.004, 0.413, -0.021,
-    -0.004, 1.0, -0.001, 0.001,
-    -0.413, -0.001, 0.911, -0.044,
-    0.0, 0.0, 0.0, 1.0,
-];
+// FK's initial guess, as AnalyticalKinematics.__init__.
 const FIRST_ITERATIONS: usize = 20;
 const ITERATIONS: usize = 3;
 // Python retries forever; a bound turns a stuck solve into a dropped buffer.

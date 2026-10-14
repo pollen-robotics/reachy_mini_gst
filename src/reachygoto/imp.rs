@@ -20,7 +20,8 @@ use gst_base::subclass::base_src::CreateSuccess;
 use gst_base::subclass::prelude::*;
 
 use crate::pose::{
-    Interpolation, Pose, create_head_pose, linear_pose_interpolation, magic_distance,
+    INIT_ANTENNAS, Interpolation, Pose, SLEEP_ANTENNAS, SLEEP_HEAD_POSE, create_head_pose,
+    linear_pose_interpolation, magic_distance,
 };
 use crate::{TARGET_CAPS, TARGET_LEN, to_bytes};
 
@@ -32,16 +33,6 @@ static CAT: LazyLock<gst::DebugCategory> = LazyLock::new(|| {
     )
 });
 
-// The daemon's Backend constants.
-#[rustfmt::skip]
-const SLEEP_HEAD_POSE: Pose = [
-    0.911, 0.004, 0.413, -0.021,
-    -0.004, 1.0, -0.001, 0.001,
-    -0.413, -0.001, 0.911, -0.044,
-    0.0, 0.0, 0.0, 1.0,
-];
-const SLEEP_ANTENNAS: [f64; 2] = [-3.05, 3.05];
-const INIT_ANTENNAS: [f64; 2] = [-0.1745, 0.1745];
 // wake_up's lift lasts 20 ms per magic-mm of pose distance.
 const SECONDS_PER_MAGIC_MM: f64 = 20.0 / 1000.0;
 const DEFAULT_RATE: u32 = 50;

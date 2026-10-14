@@ -17,6 +17,7 @@ mod reachyik;
 mod reachyinterp;
 mod reachyminisink;
 mod reachyminisrc;
+mod reachymix;
 mod reachymoveparse;
 mod yunettensordec;
 
@@ -44,6 +45,7 @@ fn plugin_init(plugin: &gst::Plugin) -> Result<(), glib::BoolError> {
     reachyminisink::register(plugin)?;
     reachyminisrc::register(plugin)?;
     reachyfk::register(plugin)?;
+    reachymix::register(plugin)?;
     yunettensordec::register(plugin)?;
     reachyfacetrack::register(plugin)
 }

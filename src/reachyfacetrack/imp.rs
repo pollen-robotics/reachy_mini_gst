@@ -34,8 +34,8 @@ use crate::camera::{
     CALIBRATION_SIZE, Calibration, Intrinsics, intrinsics_for_size, undistort_point,
 };
 use crate::pose::{
-    IDENTITY, Pose, as_euler_xyz, compose, from_euler_xyz, from_matrix, linear_pose_interpolation,
-    look_at_world_pose, rotation,
+    IDENTITY, INIT_ANTENNAS, Pose, as_euler_xyz, compose, from_euler_xyz, from_matrix,
+    linear_pose_interpolation, look_at_world_pose, rotation,
 };
 use crate::{TARGET_CAPS, TARGET_LEN, from_bytes, to_bytes};
 
@@ -54,7 +54,6 @@ const TICK: gst::ClockTime = gst::ClockTime::from_mseconds(20);
 const LOST_TIMEOUT: gst::ClockTime = gst::ClockTime::from_seconds(2);
 // How far back head poses are kept to find the one at capture.
 const POSE_HISTORY: gst::ClockTime = gst::ClockTime::from_seconds(1);
-const INIT_ANTENNAS: [f64; 2] = [-0.1745, 0.1745];
 
 /// face_detector.Face, in pixels.
 #[derive(Debug, Clone, Copy, Default)]
