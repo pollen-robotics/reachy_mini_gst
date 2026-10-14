@@ -150,8 +150,8 @@ fn composes_like_python() {
 }
 
 /// Until a target is set the tick emits nothing (the sink keeps its pinned
-/// goals). A partial first target merges into the measured pose; `pin` sets
-/// the target to it.
+/// goals). A partial first target merges into the measured pose; `pin`
+/// forgets the target, silencing the tick again.
 #[test]
 fn seeds_from_the_measured_pose() {
     let (e, mut h) = harness();
@@ -178,7 +178,8 @@ fn seeds_from_the_measured_pose() {
     assert_eq!(tick(&mut h), up);
 
     e.set_property("pin", true);
-    assert_eq!(tick(&mut h), rest, "pin takes the measured pose");
+    assert!(h.crank_single_clock_wait().is_ok());
+    assert!(h.try_pull().is_none(), "pin silences the tick");
 }
 
 /// A linked move drives the head and blocks targets until it ends; its last

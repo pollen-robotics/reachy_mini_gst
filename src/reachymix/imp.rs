@@ -16,11 +16,12 @@
 //!   the head pose by weight;
 //! - `speech-offsets`: the wobbler's 6-DOF offset, composed on top;
 //! - `pose` pad: the measured pose, the base a partial first target (body
-//!   yaw alone, say) merges into, and what `pin` sets the target to.
+//!   yaw alone, say) merges into.
 //!
-//! Nothing is emitted until a target was set: with torque just on, the
+//! Nothing is emitted while there is no target: with torque just on, the
 //! goals the sink pinned to the present joints stay as they are (IK of the
-//! measured pose would move the head a little).
+//! measured pose would move the head a little). `pin` forgets the target for
+//! that reason, as enable_motors pins the targets in joint space.
 
 use std::sync::{LazyLock, Mutex};
 
@@ -283,7 +284,7 @@ impl ObjectImpl for Mix {
                     "The SDK's target antennas <right, left> in rad. Ignored while a move runs",
                 ),
                 glib::ParamSpecBoolean::builder("pin")
-                    .blurb("Write true to set the target to the measured pose (before torque on)")
+                    .blurb("Write true when torque comes on: forgets the target, so the goals the sink pinned to the present joints hold until a new one")
                     .flags(glib::ParamFlags::WRITABLE)
                     .build(),
                 doubles(
@@ -359,7 +360,7 @@ impl ObjectImpl for Mix {
             }
             "pin" => {
                 if value.get::<bool>().unwrap_or(false) {
-                    inputs.target = inputs.pose;
+                    inputs.target = None;
                 }
             }
             "tracking-aim" => {
