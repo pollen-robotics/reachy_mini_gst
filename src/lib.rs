@@ -19,6 +19,7 @@ mod reachyminisink;
 mod reachyminisrc;
 mod reachymix;
 mod reachymoveparse;
+mod ticker;
 mod yunettensordec;
 
 /// Head pose (4x4 row-major), body yaw, antennas [right, left]: 19 f64 LE.

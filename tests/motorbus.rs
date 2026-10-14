@@ -202,10 +202,13 @@ fn mode_drives_torque() {
     let pipeline = motor_pipeline(&bus.port);
     let motors = pipeline.by_name("motors").unwrap();
     pipeline.set_state(gst::State::Playing).unwrap();
-    let mode_msg = |m: &gst::Message| {
-        matches!(m.view(), gst::MessageView::Element(e)
-            if e.structure().is_some_and(|s| s.name() == "reachyminisink-mode"))
+    let answer = |name: &'static str| {
+        move |m: &gst::Message| {
+            matches!(m.view(), gst::MessageView::Element(e)
+                if e.structure().is_some_and(|s| s.name() == name))
+        }
     };
+    let mode_msg = answer("reachyminisink-mode");
     for id in IDS {
         eventually("torque on", || torque(&bus, id) == 1);
     }
@@ -213,7 +216,7 @@ fn mode_drives_torque() {
     motors.set_property_from_str("mode", "disabled");
     let msg = wait_for(&pipeline, Duration::from_secs(2), mode_msg);
     let s = msg.structure().unwrap();
-    assert_eq!(s.get::<&str>("mode").unwrap(), "disabled");
+    assert_eq!(s.value("mode").unwrap().serialize().unwrap(), "disabled");
     assert!(s.get::<bool>("ok").unwrap());
     assert_eq!(
         motors.property_value("mode").serialize().unwrap(),
@@ -234,7 +237,12 @@ fn mode_drives_torque() {
         "set-torque-ids",
         &[&vec!["right_antenna".to_string()], &true],
     );
-    wait_for(&pipeline, Duration::from_secs(2), mode_msg);
+    let msg = wait_for(
+        &pipeline,
+        Duration::from_secs(2),
+        answer("reachyminisink-torque"),
+    );
+    assert!(msg.structure().unwrap().get::<bool>("ok").unwrap());
     eventually("right antenna torque on", || torque(&bus, 17) == 1);
     assert_eq!(torque(&bus, 18), 0);
 

@@ -6,9 +6,10 @@ glued as the daemon runs them: the detector handles every 30 fps frame and
 leaves its latest observation, and each 50 Hz control tick (from 20 ms on)
 takes it as Backend.step_head_tracking / set_tracking_face do, projecting
 the face from the head pose at the frame's capture time (reachy_mini #1396).
-Frames reach the tracker LATENCY after capture, as on the robot. The one
-substitution reachyfacetrack makes: that pose is the commanded aim at capture,
-interpolated from a one second history of ticks (no FK yet).
+Frames reach the tracker LATENCY after capture, as on the robot. The head
+pose is the commanded aim at capture, interpolated from a one second history
+of ticks; the test feeds reachyfacetrack's own targets back on its `pose` pad
+so its measured history is that same commanded one.
 
 Run with reachy_mini's venv:
 

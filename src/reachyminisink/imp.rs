@@ -40,44 +40,22 @@ const DEAD_TIMEOUT: Duration = Duration::from_secs(1);
 type Error = Box<dyn std::error::Error>;
 
 /// io.protocol.MotorControlMode, minus gravity compensation (Placo only).
-#[derive(Debug, Eq, PartialEq, Hash, Clone, Copy, glib::Enum)]
+#[derive(Debug, Default, Eq, PartialEq, Hash, Clone, Copy, glib::Enum)]
 #[repr(u32)]
 #[enum_type(name = "GstReachyMotorMode")]
 pub enum Mode {
+    #[default]
     #[enum_value(name = "Torque on, goals written", nick = "enabled")]
     Enabled,
     #[enum_value(name = "Torque off, goals ignored", nick = "disabled")]
     Disabled,
 }
 
-impl Mode {
-    fn nick(self) -> &'static str {
-        match self {
-            Mode::Enabled => "enabled",
-            Mode::Disabled => "disabled",
-        }
-    }
-}
-
+#[derive(Default)]
 struct Settings {
     serial_port: Option<String>,
-    /// Mode asked for; applied in render().
+    /// Mode asked for, applied at start.
     mode: Mode,
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            serial_port: None,
-            mode: Mode::Enabled,
-        }
-    }
-}
-
-/// A bus operation on the motors.
-enum Op {
-    Mode(Mode),
-    Torque { names: Vec<String>, on: bool },
 }
 
 #[derive(Default)]
@@ -108,24 +86,16 @@ fn enable(c: &mut Controller) -> Result<(), Error> {
 }
 
 impl Sink {
-    /// Runs `op` on the bus now; before start, the mode is applied at start.
-    fn run_op(&self, op: Op) {
-        if let State::Started { bus, applied, .. } = &mut *self.state.lock().unwrap() {
-            let mut c = bus.controller.lock().unwrap();
-            *applied = self.apply(&mut c, op, *applied);
-        }
-    }
-
-    fn report(&self, what: &str, result: &Result<(), Error>) {
-        let mut s = gst::Structure::builder("reachyminisink-mode")
-            .field("mode", what)
-            .field("ok", result.is_ok());
-        if let Err(e) = result {
-            gst::warning!(CAT, imp = self, "{} failed: {}", what, e);
-            s = s.field("error", e.to_string());
-        } else {
-            gst::info!(CAT, imp = self, "Motors: {}", what);
-        }
+    /// Posts `s` (with `ok`, and `error` on failure): the application's
+    /// answer to a mode or torque command.
+    fn report(&self, s: gst::structure::Builder, result: &Result<(), Error>) {
+        let s = match result {
+            Ok(()) => s.field("ok", true),
+            Err(e) => {
+                gst::warning!(CAT, imp = self, "Motor command failed: {}", e);
+                s.field("ok", false).field("error", e.to_string())
+            }
+        };
         let _ = self.obj().post_message(
             gst::message::Element::builder(s.build())
                 .src(&*self.obj())
@@ -133,46 +103,53 @@ impl Sink {
         );
     }
 
-    /// Runs one queued op on the bus; Ok(mode) is the mode now in effect.
-    fn apply(&self, c: &mut Controller, op: Op, applied: Mode) -> Mode {
-        match op {
-            Op::Mode(mode) => {
-                let result = match mode {
-                    Mode::Enabled => enable(c),
-                    Mode::Disabled => c.disable_torque(),
-                };
-                let ok = result.is_ok();
-                self.report(mode.nick(), &result);
-                if ok { mode } else { applied }
+    /// set_motor_control_mode, on the bus now; before start, at start.
+    fn set_mode(&self, mode: Mode) {
+        if let State::Started { bus, applied, .. } = &mut *self.state.lock().unwrap() {
+            let mut c = bus.controller.lock().unwrap();
+            let result = match mode {
+                Mode::Enabled => enable(&mut c),
+                Mode::Disabled => c.disable_torque(),
+            };
+            if result.is_ok() {
+                *applied = mode;
+                gst::info!(CAT, imp = self, "Motors {:?}", mode);
             }
-            Op::Torque { names, on } => {
-                let ids_by_name = c.get_motor_name_id();
-                let result = names
-                    .iter()
-                    .map(|n| {
-                        ids_by_name
-                            .get(n)
-                            .copied()
-                            .ok_or_else(|| format!("unknown motor {n}").into())
-                    })
-                    .collect::<Result<Vec<u8>, Error>>()
-                    .and_then(|ids| {
-                        if on {
-                            c.enable_torque_on_ids(&ids)
-                        } else {
-                            c.disable_torque_on_ids(&ids)
-                        }
-                    });
-                self.report(
-                    &format!(
-                        "torque {} on {}",
-                        if on { "on" } else { "off" },
-                        names.join(",")
-                    ),
-                    &result,
-                );
-                applied
-            }
+            self.report(
+                gst::Structure::builder("reachyminisink-mode").field("mode", mode),
+                &result,
+            );
+        }
+    }
+
+    /// set_torque with motor names (body_rotation, stewart_1..6,
+    /// right_antenna, left_antenna).
+    fn set_torque(&self, names: Vec<String>, on: bool) {
+        if let State::Started { bus, .. } = &*self.state.lock().unwrap() {
+            let mut c = bus.controller.lock().unwrap();
+            let ids_by_name = c.get_motor_name_id();
+            let result = names
+                .iter()
+                .map(|n| {
+                    ids_by_name
+                        .get(n)
+                        .copied()
+                        .ok_or_else(|| format!("unknown motor {n}").into())
+                })
+                .collect::<Result<Vec<u8>, Error>>()
+                .and_then(|ids| {
+                    if on {
+                        c.enable_torque_on_ids(&ids)
+                    } else {
+                        c.disable_torque_on_ids(&ids)
+                    }
+                });
+            self.report(
+                gst::Structure::builder("reachyminisink-torque")
+                    .field("motors", gst::Array::new(&names))
+                    .field("on", on),
+                &result,
+            );
         }
     }
 }
@@ -195,7 +172,7 @@ impl ObjectImpl for Sink {
                     .build(),
                 glib::ParamSpecEnum::builder_with_default("mode", Mode::Enabled)
                     .nick("Motor control mode")
-                    .blurb("enabled: goals pinned to the present pose, torque on; disabled: torque off, goals ignored. Reported by a reachyminisink-mode message")
+                    .blurb("enabled: goals pinned to the present pose, torque on; disabled: torque off, goals ignored. Answered by a reachyminisink-mode message")
                     .mutable_playing()
                     .build(),
             ]
@@ -207,7 +184,6 @@ impl ObjectImpl for Sink {
     fn signals() -> &'static [glib::subclass::Signal] {
         static SIGNALS: LazyLock<Vec<glib::subclass::Signal>> = LazyLock::new(|| {
             vec![
-                // set_torque with motor names (body_rotation, stewart_1..6, right_antenna, left_antenna).
                 glib::subclass::Signal::builder("set-torque-ids")
                     .param_types([Vec::<String>::static_type(), bool::static_type()])
                     .action()
@@ -215,7 +191,7 @@ impl ObjectImpl for Sink {
                         let sink = args[0].get::<super::Sink>().unwrap();
                         let names = args[1].get::<Vec<String>>().unwrap();
                         let on = args[2].get::<bool>().unwrap();
-                        sink.imp().run_op(Op::Torque { names, on });
+                        sink.imp().set_torque(names, on);
                         None
                     })
                     .build(),
@@ -232,7 +208,7 @@ impl ObjectImpl for Sink {
                 let mode = value.get().expect("type checked upstream");
                 settings.mode = mode;
                 drop(settings);
-                self.run_op(Op::Mode(mode));
+                self.set_mode(mode);
             }
             _ => unimplemented!(),
         }
@@ -333,7 +309,7 @@ impl BaseSinkImpl for Sink {
             applied: mode,
             last_ok: Instant::now(),
         };
-        gst::info!(CAT, imp = self, "Started, motors {}", mode.nick());
+        gst::info!(CAT, imp = self, "Started, motors {:?}", mode);
         Ok(())
     }
 

@@ -184,20 +184,7 @@ impl Src {
         };
         let result = hardware_errors(c, id);
         gst::log!(CAT, imp = self, "Hardware check of {}: {:?}", name, result);
-        match result {
-            Ok(errors) if errors.is_empty() => None,
-            Ok(errors) => Some((name, errors)),
-            Err(err) => {
-                gst::debug!(
-                    CAT,
-                    imp = self,
-                    "Hardware error check of {} failed: {}",
-                    name,
-                    err
-                );
-                None
-            }
-        }
+        result.ok().filter(|e| !e.is_empty()).map(|e| (name, e))
     }
 
     /// RobotBackend's control_loop_stats, as a reachyminisrc-stats message.

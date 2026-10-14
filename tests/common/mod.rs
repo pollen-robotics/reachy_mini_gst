@@ -189,8 +189,6 @@ fn handle(packet: &[u8], motors: &Arc<Mutex<Motors>>) -> Vec<Vec<u8>> {
     }
     let u16_at = |i: usize| u16::from_le_bytes([body[i], body[i + 1]]);
     match instruction {
-        // Ping: model number (XL330-M288) and firmware version.
-        0x01 => vec![status(id, &[0xB0, 0x04, 46])],
         0x02 => m
             .read(id, u16_at(0), u16_at(2))
             .map(|d| vec![status(id, &d)])

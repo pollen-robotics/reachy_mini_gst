@@ -95,10 +95,28 @@ fn frame(k: u64, faces: &[ScriptedFace]) -> gst::Buffer {
     buffer
 }
 
+/// facetrack_ref.py projects each frame from the commanded aim at capture
+/// time; feeding the element's own targets back on its `pose` pad makes its
+/// measured history that same commanded one.
 #[test]
 fn ticks_at_50hz_like_python_head_tracking() {
     init();
-    let (_e, mut h) = harness();
+    let (e, mut h) = harness();
+    let mut poses = gst_check::Harness::with_element(&e, Some("pose"), None);
+    poses.set_src_caps_str("application/x-reachy-target");
+    // The script's history starts with (0, identity).
+    let mut identity = [0.0f64; 19];
+    for i in [0, 5, 10, 15] {
+        identity[i] = 1.0;
+    }
+    let mut first = gst::Buffer::from_slice(
+        identity
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<u8>>(),
+    );
+    first.get_mut().unwrap().set_pts(gst::ClockTime::ZERO);
+    assert_eq!(poses.push(first), Ok(gst::FlowSuccess::Ok));
     h.use_testclock();
     h.set_src_caps_str("video/x-raw,format=GRAY8,width=320,height=180,framerate=30/1");
     h.play();
@@ -119,6 +137,7 @@ fn ticks_at_50hz_like_python_head_tracking() {
             Some(gst::ClockTime::from_nseconds(j * TICK_NS)),
             "tick {j} time"
         );
+        assert_eq!(poses.push(buf.copy()), Ok(gst::FlowSuccess::Ok));
         let map = buf.map_readable().unwrap();
         out.push(
             map.as_chunks::<8>()

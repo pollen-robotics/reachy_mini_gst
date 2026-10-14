@@ -15,16 +15,12 @@
 //! - `tracking-aim` + `tracking-weight`: the face tracker's aim, blended into
 //!   the head pose by weight;
 //! - `speech-offsets`: the wobbler's 6-DOF offset, composed on top;
-//! - `pose` pad: the measured pose, the base a partial first target (body yaw
-//!   alone, say) merges into, and what `pin` sets the target to (enable_motors
-//!   pins the goals to the present pose before torque on).
+//! - `pose` pad: the measured pose, the base a partial first target (body
+//!   yaw alone, say) merges into, and what `pin` sets the target to.
 //!
-//! Nothing is emitted until something set a target: with torque just on, the
-//! goals the sink pinned stay as they are (IK of the measured pose would
-//! move the head a little).
-//!
-//! A task on the pipeline clock ticks at `rate`, like reachyfacetrack; the
-//! output never waits on an input.
+//! Nothing is emitted until a target was set: with torque just on, the
+//! goals the sink pinned to the present joints stay as they are (IK of the
+//! measured pose would move the head a little).
 
 use std::sync::{LazyLock, Mutex};
 
@@ -35,7 +31,8 @@ use gst::subclass::prelude::*;
 use crate::pose::{
     IDENTITY, Pose, compose, compose_world_offset, from_euler_xyz, linear_pose_interpolation,
 };
-use crate::{TARGET_CAPS, TARGET_LEN, from_bytes, to_bytes};
+use crate::ticker::{self, Tick, Ticker};
+use crate::{TARGET_CAPS, TARGET_LEN, from_bytes};
 
 static CAT: LazyLock<gst::DebugCategory> = LazyLock::new(|| {
     gst::DebugCategory::new(
@@ -45,7 +42,8 @@ static CAT: LazyLock<gst::DebugCategory> = LazyLock::new(|| {
     )
 });
 
-const DEFAULT_RATE: u32 = 50;
+// RobotBackend.control_loop_frequency.
+const TICK: gst::ClockTime = gst::ClockTime::from_mseconds(20);
 
 type Target = [f64; TARGET_LEN];
 
@@ -64,7 +62,6 @@ struct Inputs {
     aim: Option<Pose>,
     weight: f64,
     offsets: [f64; 6],
-    rate: u32,
 }
 
 impl Inputs {
@@ -74,7 +71,7 @@ impl Inputs {
         movepad.is_linked() && !self.move_eos
     }
 
-    /// The pose handed to IK this tick, or None until a target was set.
+    /// The pose handed to IK this tick, or None while there is no target.
     fn compose_target(&self, movepad: &gst::Pad) -> Option<Target> {
         let base = if self.move_running(movepad) {
             self.move_latest.or(self.target)
@@ -101,31 +98,12 @@ impl Inputs {
     }
 }
 
-/// The tick task's own state.
-struct Control {
-    next_tick: u64,
-    started: bool,
-    clock_id: Option<gst::SingleShotClockId>,
-    flushing: bool,
-}
-
-impl Default for Control {
-    fn default() -> Self {
-        Self {
-            next_tick: 1,
-            started: false,
-            clock_id: None,
-            flushing: false,
-        }
-    }
-}
-
 pub struct Mix {
     posepad: gst::Pad,
     movepad: gst::Pad,
     srcpad: gst::Pad,
     inputs: Mutex<Inputs>,
-    control: Mutex<Control>,
+    ticker: Ticker,
 }
 
 fn parse_target(buffer: &gst::Buffer, what: &str) -> Result<Target, gst::FlowError> {
@@ -143,10 +121,6 @@ fn parse_target(buffer: &gst::Buffer, what: &str) -> Result<Target, gst::FlowErr
 }
 
 impl Mix {
-    fn tick_period(&self) -> gst::ClockTime {
-        gst::ClockTime::SECOND / u64::from(self.inputs.lock().unwrap().rate.max(1))
-    }
-
     fn pose_chain(&self, buffer: gst::Buffer) -> Result<gst::FlowSuccess, gst::FlowError> {
         let pose = parse_target(&buffer, "Pose")?;
         self.inputs.lock().unwrap().pose = Some(pose);
@@ -180,15 +154,9 @@ impl Mix {
 
     /// Both sink pads end their streams here: nothing goes downstream.
     fn sink_event(&self, pad: &gst::Pad, event: gst::Event) -> bool {
-        use gst::EventView;
-
         gst::log!(CAT, obj = pad, "Handling event {:?}", event);
-        match event.view() {
-            EventView::Eos(_) if pad == &self.movepad => self.end_move("eos"),
-            EventView::FlushStop(_) if pad == &self.movepad => {
-                self.inputs.lock().unwrap().move_latest = None
-            }
-            _ => (),
+        if matches!(event.view(), gst::EventView::Eos(_)) && pad == &self.movepad {
+            self.end_move("eos");
         }
         true
     }
@@ -200,108 +168,14 @@ impl Mix {
         gst::debug!(CAT, imp = self, "Move started");
     }
 
-    /// The control tick, on the src pad's task.
     fn tick(&self) {
-        let obj = self.obj();
-        let (Some(clock), Some(base_time), gst::State::Playing) =
-            (obj.clock(), obj.base_time(), obj.current_state())
-        else {
-            // Ticks only run on the pipeline clock, in PLAYING.
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            return;
-        };
-
-        let mut control = self.control.lock().unwrap();
-        if control.flushing {
-            drop(control);
-            let _ = self.srcpad.pause_task();
-            return;
-        }
-        if !control.started {
-            control.started = true;
-            drop(control);
-            // create_stream_id wants at most one sink pad: name the stream ourselves.
-            let stream_id = format!("{}/targets", obj.path_string());
-            self.srcpad
-                .push_event(gst::event::StreamStart::new(&stream_id));
-            self.srcpad
-                .push_event(gst::event::Caps::new(&gst::Caps::new_empty_simple(
-                    TARGET_CAPS,
-                )));
-            let segment = gst::FormattedSegment::<gst::ClockTime>::new();
-            self.srcpad.push_event(gst::event::Segment::new(&segment));
-            control = self.control.lock().unwrap();
-        }
-        let period = self.tick_period();
-        let now = period * control.next_tick;
-        let id = clock.new_single_shot_id(base_time + now);
-        control.clock_id = Some(id.clone());
-        drop(control);
-
-        let (wait, _jitter) = id.wait();
-        let mut control = self.control.lock().unwrap();
-        control.clock_id = None;
-        if wait == Err(gst::ClockError::Unscheduled) || control.flushing {
-            return;
-        }
-        // Like the daemon's loop, a late tick is not replayed: resume from now.
-        let late_by = clock.time().saturating_sub(base_time).saturating_sub(now);
-        control.next_tick += 1 + late_by.nseconds() / period.nseconds();
-        drop(control);
-
-        let target = self.inputs.lock().unwrap().compose_target(&self.movepad);
-        let Some(target) = target else {
-            // Nothing drives the head yet: the sink keeps its pinned goals.
-            return;
-        };
-        let mut buffer = gst::Buffer::from_mut_slice(to_bytes(&target));
-        let b = buffer.get_mut().unwrap();
-        b.set_pts(now);
-        b.set_duration(period);
-        if let Err(err) = self.srcpad.push(buffer) {
-            gst::debug!(CAT, imp = self, "Pausing after {:?}", err);
-            let _ = self.srcpad.pause_task();
-        }
-    }
-
-    fn src_activatemode(
-        &self,
-        pad: &gst::Pad,
-        mode: gst::PadMode,
-        active: bool,
-    ) -> Result<(), gst::LoggableError> {
-        if mode != gst::PadMode::Push {
-            return Err(gst::loggable_error!(CAT, "Push mode only"));
-        }
-        if active {
-            *self.control.lock().unwrap() = Control::default();
-            let imp = self.ref_counted();
-            pad.start_task(move || imp.tick())
-                .map_err(|_| gst::loggable_error!(CAT, "Failed to start the tick task"))
-        } else {
-            self.unschedule(true);
-            pad.stop_task()
-                .map_err(|_| gst::loggable_error!(CAT, "Failed to stop the tick task"))
-        }
-    }
-
-    fn unschedule(&self, flushing: bool) {
-        let mut control = self.control.lock().unwrap();
-        control.flushing |= flushing;
-        if let Some(id) = control.clock_id.take() {
-            id.unschedule();
-        }
-    }
-
-    fn src_query(&self, pad: &gst::Pad, query: &mut gst::QueryRef) -> bool {
-        match query.view_mut() {
-            // A live control stream: each target leaves at its own time.
-            gst::QueryViewMut::Latency(q) => {
-                q.set(true, gst::ClockTime::ZERO, gst::ClockTime::NONE);
-                true
+        self.ticker.run(self.obj().upcast_ref(), &self.srcpad, |_| {
+            match self.inputs.lock().unwrap().compose_target(&self.movepad) {
+                Some(target) => Tick::Push(target.to_vec()),
+                // Nothing drives the head: the sink keeps its goals.
+                None => Tick::Skip,
             }
-            _ => gst::Pad::query_default(pad, Some(&*self.obj()), query),
-        }
+        });
     }
 }
 
@@ -362,11 +236,18 @@ impl ObjectSubclass for Mix {
                 Mix::catch_panic_pad_function(
                     parent,
                     || Err(gst::loggable_error!(CAT, "Panic activating src pad")),
-                    |m| m.src_activatemode(pad, mode, active),
+                    |m| {
+                        let imp = m.ref_counted();
+                        m.ticker.activate(pad, mode, active, move || imp.tick())
+                    },
                 )
             })
             .query_function(|pad, parent, query| {
-                Mix::catch_panic_pad_function(parent, || false, |m| m.src_query(pad, query))
+                Mix::catch_panic_pad_function(
+                    parent,
+                    || false,
+                    |m| ticker::query(pad, m.obj().upcast_ref(), query),
+                )
             })
             .build();
 
@@ -374,11 +255,8 @@ impl ObjectSubclass for Mix {
             posepad,
             movepad,
             srcpad,
-            inputs: Mutex::new(Inputs {
-                rate: DEFAULT_RATE,
-                ..Inputs::default()
-            }),
-            control: Mutex::default(),
+            inputs: Mutex::default(),
+            ticker: Ticker::new(TICK),
         }
     }
 }
@@ -386,19 +264,16 @@ impl ObjectSubclass for Mix {
 impl ObjectImpl for Mix {
     fn properties() -> &'static [glib::ParamSpec] {
         static PROPERTIES: LazyLock<Vec<glib::ParamSpec>> = LazyLock::new(|| {
-            let doubles = |name: &str, blurb: &str, flags: glib::ParamFlags| {
+            let doubles = |name: &str, blurb: &str| {
                 gst::ParamSpecArray::builder(name)
                     .blurb(blurb)
                     .element_spec(&glib::ParamSpecDouble::builder("value").build())
-                    .flags(flags)
                     .build()
             };
-            let rw = glib::ParamFlags::READWRITE;
             vec![
                 doubles(
                     "head",
                     "The SDK's target head pose, 4x4 row-major (16 values). Ignored while a move runs",
-                    rw,
                 ),
                 glib::ParamSpecDouble::builder("body-yaw")
                     .blurb("The SDK's target body yaw in rad. Ignored while a move runs")
@@ -406,7 +281,6 @@ impl ObjectImpl for Mix {
                 doubles(
                     "antennas",
                     "The SDK's target antennas <right, left> in rad. Ignored while a move runs",
-                    rw,
                 ),
                 glib::ParamSpecBoolean::builder("pin")
                     .blurb("Write true to set the target to the measured pose (before torque on)")
@@ -415,7 +289,6 @@ impl ObjectImpl for Mix {
                 doubles(
                     "tracking-aim",
                     "The face tracker's aim as a target (head used); empty: no aim",
-                    rw,
                 ),
                 glib::ParamSpecDouble::builder("tracking-weight")
                     .blurb("Blend weight of the tracking aim into the head pose")
@@ -425,15 +298,7 @@ impl ObjectImpl for Mix {
                 doubles(
                     "speech-offsets",
                     "Head wobbler offsets <x, y, z (m), roll, pitch, yaw (rad)> composed in world frame",
-                    rw,
                 ),
-                glib::ParamSpecUInt::builder("rate")
-                    .blurb("Ticks per second")
-                    .minimum(1)
-                    .maximum(1000)
-                    .default_value(DEFAULT_RATE)
-                    .mutable_ready()
-                    .build(),
                 glib::ParamSpecBoolean::builder("move-running")
                     .blurb("A move source is linked and has not ended")
                     .flags(glib::ParamFlags::READABLE)
@@ -523,7 +388,6 @@ impl ObjectImpl for Mix {
                     v.len()
                 ),
             },
-            "rate" => inputs.rate = value.get().expect("type checked upstream"),
             _ => unimplemented!(),
         }
     }
@@ -537,7 +401,6 @@ impl ObjectImpl for Mix {
             "tracking-aim" => array(inputs.aim.as_ref().map_or(&[][..], |a| &a[..])),
             "tracking-weight" => inputs.weight.to_value(),
             "speech-offsets" => array(&inputs.offsets),
-            "rate" => inputs.rate.to_value(),
             "move-running" => inputs.move_running(&self.movepad).to_value(),
             _ => unimplemented!(),
         }
@@ -597,16 +460,10 @@ impl ElementImpl for Mix {
                 inputs.move_eos = false;
             }
             // Don't leave the task blocked on a tick that PAUSED will never reach.
-            gst::StateChange::PlayingToPaused => self.unschedule(false),
+            gst::StateChange::PlayingToPaused => self.ticker.unschedule(false),
             _ => (),
         }
         let success = self.parent_change_state(transition)?;
-        // Targets only flow in PLAYING, like a live source: no preroll.
-        Ok(match transition {
-            gst::StateChange::ReadyToPaused | gst::StateChange::PlayingToPaused => {
-                gst::StateChangeSuccess::NoPreroll
-            }
-            _ => success,
-        })
+        Ok(ticker::no_preroll(transition, success))
     }
 }

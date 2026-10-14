@@ -30,6 +30,7 @@ fn init() {
     });
 }
 
+#[rustfmt::skip]
 fn head_pose(x: f64, y: f64, z: f64, roll: f64, pitch: f64, yaw: f64) -> [f64; 16] {
     // Same maths as pose::create_head_pose, kept local so the test doesn't lean on the crate.
     let (sr, cr) = roll.to_radians().sin_cos();
@@ -37,22 +38,10 @@ fn head_pose(x: f64, y: f64, z: f64, roll: f64, pitch: f64, yaw: f64) -> [f64; 1
     let (sy, cy) = yaw.to_radians().sin_cos();
     // Rz(yaw) Ry(pitch) Rx(roll), row-major.
     [
-        cy * cp,
-        cy * sp * sr - sy * cr,
-        cy * sp * cr + sy * sr,
-        x, //
-        sy * cp,
-        sy * sp * sr + cy * cr,
-        sy * sp * cr - cy * sr,
-        y, //
-        -sp,
-        cp * sr,
-        cp * cr,
-        z, //
-        0.0,
-        0.0,
-        0.0,
-        1.0,
+        cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr, x,
+        sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr, y,
+        -sp, cp * sr, cp * cr, z,
+        0.0, 0.0, 0.0, 1.0,
     ]
 }
 

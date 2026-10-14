@@ -17,9 +17,9 @@
 //! The look-at starts from the head pose when the frame was captured, as in
 //! reachy_mini #1396: frames are 50-150 ms old when a tick takes them, and
 //! the head may have turned meanwhile. That pose is the measured one from
-//! the `pose` pad (`reachyminisrc ! reachyfk`), interpolated at capture time;
-//! with nothing on that pad, the commanded aim at capture time. Both keep a
-//! one second history; buffer PTS and tick times share the running time.
+//! the `pose` pad (`reachyminisrc ! reachyfk`), kept for a second and
+//! interpolated at capture time; buffer PTS and tick times share the running
+//! time. Without poses, faces aren't projected.
 
 use std::collections::VecDeque;
 use std::sync::{LazyLock, Mutex};
@@ -37,7 +37,8 @@ use crate::pose::{
     IDENTITY, INIT_ANTENNAS, Pose, as_euler_xyz, compose, from_euler_xyz, from_matrix,
     linear_pose_interpolation, look_at_world_pose, rotation,
 };
-use crate::{TARGET_CAPS, TARGET_LEN, from_bytes, to_bytes};
+use crate::ticker::{self, Tick, Ticker};
+use crate::{TARGET_CAPS, TARGET_LEN, from_bytes};
 
 static CAT: LazyLock<gst::DebugCategory> = LazyLock::new(|| {
     gst::DebugCategory::new(
@@ -231,27 +232,16 @@ struct Observation {
 /// Control side: what the 50 Hz tick owns.
 struct Control {
     aim: Pose,
-    /// (tick time, aim sent) for the last POSE_HISTORY, oldest first.
-    history: VecDeque<(gst::ClockTime, Pose)>,
     target: Option<Pose>,
     last_seen: Option<gst::ClockTime>,
-    next_tick: u64,
-    started: bool,
-    clock_id: Option<gst::SingleShotClockId>,
-    flushing: bool,
 }
 
 impl Default for Control {
     fn default() -> Self {
         Self {
             aim: IDENTITY,
-            history: VecDeque::from([(gst::ClockTime::ZERO, IDENTITY)]),
             target: None,
             last_seen: None,
-            next_tick: 1,
-            started: false,
-            clock_id: None,
-            flushing: false,
         }
     }
 }
@@ -287,8 +277,8 @@ struct Measured {
 }
 
 impl Control {
-    /// step_head_tracking at tick time `now`, with the latest observation.
-    /// `measured` is the measured head pose at the observation's capture, if any.
+    /// step_head_tracking at tick time `now`, with the latest observation and
+    /// the measured head pose at its capture.
     fn step(
         &mut self,
         observation: Option<Observation>,
@@ -296,16 +286,12 @@ impl Control {
         now: gst::ClockTime,
         camera: Option<Camera>,
     ) -> Option<Pose> {
-        if let (Some(obs), Some(camera)) = (observation, camera)
-            && let (Some(center), Some(captured)) = (obs.center, obs.captured)
+        // set_tracking_face, from the head pose when the frame was captured,
+        // not now: the head may have turned since, and using the current pose
+        // counts that turn twice (reachy_mini #1396).
+        if let (Some(obs), Some(camera), Some(head)) = (observation, camera, measured)
+            && let Some(center) = obs.center
         {
-            // set_tracking_face, from the head pose when the frame was
-            // captured, not now: the head may have turned since, and using
-            // the current pose counts that turn twice (reachy_mini #1396).
-            let head = match measured {
-                Some(pose) => pose,
-                None => pose_at(&self.history, captured)?,
-            };
             let (w, h) = camera.size;
             let u = (center[0] + 1.0) * 0.5 * (w - 1.0).max(1.0);
             let v = (center[1] + 1.0) * 0.5 * (h - 1.0).max(1.0);
@@ -324,7 +310,6 @@ impl Control {
         if let Some(target) = self.target {
             self.aim = linear_pose_interpolation(&self.aim, &target, AIM_ALPHA, false)?;
         }
-        remember(&mut self.history, now, self.aim);
         Some(self.aim)
     }
 }
@@ -337,6 +322,7 @@ pub struct FaceTrack {
     detection: Mutex<Detection>,
     measured: Mutex<Measured>,
     control: Mutex<Control>,
+    ticker: Ticker,
     quarks: [glib::Quark; 2],
 }
 
@@ -494,125 +480,38 @@ impl FaceTrack {
 
     /// The control tick, on the src pad's task.
     fn tick(&self) {
-        let obj = self.obj();
-        if self.detection.lock().unwrap().eos {
-            gst::debug!(CAT, imp = self, "Video ended, ending the control stream");
-            self.srcpad.push_event(gst::event::Eos::new());
-            let _ = self.srcpad.pause_task();
-            return;
-        }
-        let clock = obj.clock();
-        let base_time = obj.base_time();
-        let (Some(clock), Some(base_time), gst::State::Playing) =
-            (clock, base_time, obj.current_state())
-        else {
-            // Ticks only run on the pipeline clock, in PLAYING.
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            return;
-        };
-
-        let mut control = self.control.lock().unwrap();
-        if control.flushing {
-            drop(control);
-            let _ = self.srcpad.pause_task();
-            return;
-        }
-        if !control.started {
-            control.started = true;
-            drop(control);
-            // create_stream_id wants at most one sink pad: name the stream ourselves.
-            let stream_id = format!("{}/targets", obj.path_string());
-            self.srcpad
-                .push_event(gst::event::StreamStart::new(&stream_id));
-            self.srcpad
-                .push_event(gst::event::Caps::new(&gst::Caps::new_empty_simple(
-                    TARGET_CAPS,
-                )));
-            let segment = gst::FormattedSegment::<gst::ClockTime>::new();
-            self.srcpad.push_event(gst::event::Segment::new(&segment));
-            control = self.control.lock().unwrap();
-        }
-        let now = TICK * control.next_tick;
-        let id = clock.new_single_shot_id(base_time + now);
-        control.clock_id = Some(id.clone());
-        drop(control);
-
-        let (wait, _jitter) = id.wait();
-        let mut control = self.control.lock().unwrap();
-        control.clock_id = None;
-        if wait == Err(gst::ClockError::Unscheduled) || control.flushing {
-            return;
-        }
-        let (observation, frame) = {
-            let mut d = self.detection.lock().unwrap();
-            (d.pending.take(), d.camera.clone())
-        };
-        let measured = observation.and_then(|o| o.captured).and_then(|t| {
-            let m = self.measured.lock().unwrap();
-            pose_at(&m.history, t)
-        });
-        let Some(aim) = control.step(observation, measured, now, frame) else {
-            drop(control);
-            gst::element_imp_error!(self, gst::StreamError::Failed, ["Degenerate head pose"]);
-            let _ = self.srcpad.pause_task();
-            return;
-        };
-        // Like the daemon's loop, a late tick is not replayed: resume from now.
-        let late_by = clock.time().saturating_sub(base_time).saturating_sub(now);
-        control.next_tick += 1 + late_by.nseconds() / TICK.nseconds();
-        drop(control);
-
-        let mut target = [0.0; TARGET_LEN];
-        target[..16].copy_from_slice(&aim);
-        target[17..].copy_from_slice(&INIT_ANTENNAS);
-        let mut buffer = gst::Buffer::from_mut_slice(to_bytes(&target));
-        let b = buffer.get_mut().unwrap();
-        b.set_pts(now);
-        b.set_duration(TICK);
-        if let Err(err) = self.srcpad.push(buffer) {
-            gst::debug!(CAT, imp = self, "Pausing after {:?}", err);
-            let _ = self.srcpad.pause_task();
-        }
-    }
-
-    fn src_activatemode(
-        &self,
-        pad: &gst::Pad,
-        mode: gst::PadMode,
-        active: bool,
-    ) -> Result<(), gst::LoggableError> {
-        if mode != gst::PadMode::Push {
-            return Err(gst::loggable_error!(CAT, "Push mode only"));
-        }
-        if active {
-            *self.control.lock().unwrap() = Control::default();
-            let imp = self.ref_counted();
-            pad.start_task(move || imp.tick())
-                .map_err(|_| gst::loggable_error!(CAT, "Failed to start the tick task"))
-        } else {
-            self.unschedule(true);
-            pad.stop_task()
-                .map_err(|_| gst::loggable_error!(CAT, "Failed to stop the tick task"))
-        }
-    }
-
-    fn unschedule(&self, flushing: bool) {
-        let mut control = self.control.lock().unwrap();
-        control.flushing |= flushing;
-        if let Some(id) = control.clock_id.take() {
-            id.unschedule();
-        }
-    }
-
-    fn src_query(&self, pad: &gst::Pad, query: &mut gst::QueryRef) -> bool {
-        match query.view_mut() {
-            // A live control stream: each target leaves at its own time.
-            gst::QueryViewMut::Latency(q) => {
-                q.set(true, gst::ClockTime::ZERO, gst::ClockTime::NONE);
-                true
-            }
-            _ => gst::Pad::query_default(pad, Some(&*self.obj()), query),
-        }
+        self.ticker
+            .run(self.obj().upcast_ref(), &self.srcpad, |now| {
+                if self.detection.lock().unwrap().eos {
+                    // The video ended: so does the control stream, so -e works.
+                    return Tick::Eos;
+                }
+                let (observation, frame) = {
+                    let mut d = self.detection.lock().unwrap();
+                    (d.pending.take(), d.camera.clone())
+                };
+                let measured = observation.and_then(|o| o.captured).and_then(|t| {
+                    let m = self.measured.lock().unwrap();
+                    pose_at(&m.history, t)
+                });
+                let step = self
+                    .control
+                    .lock()
+                    .unwrap()
+                    .step(observation, measured, now, frame);
+                let Some(aim) = step else {
+                    gst::element_imp_error!(
+                        self,
+                        gst::StreamError::Failed,
+                        ["Degenerate head pose"]
+                    );
+                    return Tick::Error;
+                };
+                let mut target = vec![0.0; TARGET_LEN];
+                target[..16].copy_from_slice(&aim);
+                target[17..].copy_from_slice(&INIT_ANTENNAS);
+                Tick::Push(target)
+            });
     }
 }
 
@@ -657,11 +556,18 @@ impl ObjectSubclass for FaceTrack {
                 FaceTrack::catch_panic_pad_function(
                     parent,
                     || Err(gst::loggable_error!(CAT, "Panic activating src pad")),
-                    |t| t.src_activatemode(pad, mode, active),
+                    |t| {
+                        let imp = t.ref_counted();
+                        t.ticker.activate(pad, mode, active, move || imp.tick())
+                    },
                 )
             })
             .query_function(|pad, parent, query| {
-                FaceTrack::catch_panic_pad_function(parent, || false, |t| t.src_query(pad, query))
+                FaceTrack::catch_panic_pad_function(
+                    parent,
+                    || false,
+                    |t| ticker::query(pad, t.obj().upcast_ref(), query),
+                )
             })
             .build();
 
@@ -673,6 +579,7 @@ impl ObjectSubclass for FaceTrack {
             detection: Mutex::default(),
             measured: Mutex::default(),
             control: Mutex::default(),
+            ticker: Ticker::new(TICK),
             quarks: [glib::Quark::from_str("face"), glib::Quark::from_str("nose")],
         }
     }
@@ -866,18 +773,13 @@ impl ElementImpl for FaceTrack {
             gst::StateChange::ReadyToPaused => {
                 *self.detection.lock().unwrap() = Detection::default();
                 *self.measured.lock().unwrap() = Measured::default();
+                *self.control.lock().unwrap() = Control::default();
             }
             // Don't leave the task blocked on a tick that PAUSED will never reach.
-            gst::StateChange::PlayingToPaused => self.unschedule(false),
+            gst::StateChange::PlayingToPaused => self.ticker.unschedule(false),
             _ => (),
         }
         let success = self.parent_change_state(transition)?;
-        // Targets only flow in PLAYING, like a live source: no preroll.
-        Ok(match transition {
-            gst::StateChange::ReadyToPaused | gst::StateChange::PlayingToPaused => {
-                gst::StateChangeSuccess::NoPreroll
-            }
-            _ => success,
-        })
+        Ok(ticker::no_preroll(transition, success))
     }
 }
