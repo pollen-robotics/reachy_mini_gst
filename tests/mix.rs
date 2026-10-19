@@ -192,6 +192,16 @@ fn seeds_from_the_measured_pose() {
 #[test]
 fn moves_take_precedence_and_hold() {
     let (e, mut h) = harness();
+    let bus = gst::Bus::new();
+    e.set_bus(Some(&bus));
+    let ended = || {
+        std::iter::from_fn(|| bus.pop_filtered(&[gst::MessageType::Element]))
+            .filter(|m| {
+                m.structure()
+                    .is_some_and(|s| s.name() == "reachymix-move-ended")
+            })
+            .count()
+    };
     let identity = target(head_pose(0.0, 0.0, 0.0, 0.0, 0.0, 0.0), 0.0, ANTENNAS);
     push_pose(&mut h, &identity, 0);
     assert!(!e.property::<bool>("move-running"));
@@ -220,6 +230,14 @@ fn moves_take_precedence_and_hold() {
     assert!(moves.push_event(gst::event::Eos::new()));
     assert!(!e.property::<bool>("move-running"), "EOS ends the move");
     assert_eq!(tick(&mut h), step2, "the last move value is held");
+    // Removing the ended move posts nothing more: the daemon would take it
+    // for the end of the next one.
+    moves
+        .srcpad()
+        .unwrap()
+        .unlink(&e.static_pad("move").unwrap())
+        .unwrap();
+    assert_eq!(ended(), 1, "one move-ended per move");
 
     // Targets are accepted again.
     set_target(&e, &elsewhere);

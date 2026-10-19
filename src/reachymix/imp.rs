@@ -136,9 +136,13 @@ impl Mix {
         Ok(gst::FlowSuccess::Ok)
     }
 
-    /// The move is over: hold where it left the head, tell the application.
+    /// The move is over: hold where it left the head, tell the application,
+    /// once per move (unlinking a move that reached EOS ends nothing).
     fn end_move(&self, reason: &str) {
         let mut inputs = self.inputs.lock().unwrap();
+        if inputs.move_eos {
+            return;
+        }
         if let Some(last) = inputs.move_latest.take() {
             inputs.target = Some(last);
         }
