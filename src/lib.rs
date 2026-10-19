@@ -10,7 +10,7 @@ mod camera;
 mod kinematics;
 pub mod mockbus;
 mod motorbus;
-mod pose;
+pub mod pose;
 mod reachyfacetrack;
 mod reachyfk;
 mod reachygoto;
