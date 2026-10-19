@@ -96,6 +96,14 @@ fn tick(h: &mut gst_check::Harness) -> Vec<f64> {
     tick_at(h).0
 }
 
+/// One tick that must emit nothing. Waits for the ticker to re-arm, so the
+/// tick is over before the test changes an input.
+fn silent_tick(h: &mut gst_check::Harness, why: &str) {
+    assert!(h.crank_single_clock_wait().is_ok());
+    assert!(h.wait_for_clock_id_waits(1, 1).is_ok(), "ticker re-armed");
+    assert!(h.try_pull().is_none(), "{why}");
+}
+
 /// set_target: the three parts are three properties.
 fn set_target(e: &gst::Element, t: &[f64; 19]) {
     e.set_property("head", gst::Array::new(t[..16].iter().copied()));
@@ -155,13 +163,11 @@ fn composes_like_python() {
 #[test]
 fn seeds_from_the_measured_pose() {
     let (e, mut h) = harness();
-    assert!(h.crank_single_clock_wait().is_ok());
-    assert!(h.try_pull().is_none(), "no goal before any pose");
+    silent_tick(&mut h, "no goal before any pose");
 
     let rest = target(head_pose(0.0, 0.0, -0.01, 0.0, 10.0, 0.0), 0.0, [-3.0, 3.0]);
     push_pose(&mut h, &rest, 0);
-    assert!(h.crank_single_clock_wait().is_ok());
-    assert!(h.try_pull().is_none(), "no goal before a target either");
+    silent_tick(&mut h, "no goal before a target either");
 
     // A partial first target merges into the measured pose.
     e.set_property("body-yaw", 0.3f64);
@@ -178,8 +184,7 @@ fn seeds_from_the_measured_pose() {
     assert_eq!(tick(&mut h), up);
 
     e.set_property("pin", true);
-    assert!(h.crank_single_clock_wait().is_ok());
-    assert!(h.try_pull().is_none(), "pin silences the tick");
+    silent_tick(&mut h, "pin silences the tick");
 }
 
 /// A linked move drives the head and blocks targets until it ends; its last
