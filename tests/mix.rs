@@ -194,6 +194,7 @@ fn moves_take_precedence_and_hold() {
     let (e, mut h) = harness();
     let bus = gst::Bus::new();
     e.set_bus(Some(&bus));
+    let warnings = || std::iter::from_fn(|| bus.pop_filtered(&[gst::MessageType::Warning])).count();
     let ended = || {
         std::iter::from_fn(|| bus.pop_filtered(&[gst::MessageType::Element]))
             .filter(|m| {
@@ -218,9 +219,11 @@ fn moves_take_precedence_and_hold() {
     );
     assert_eq!(tick(&mut h), step1);
 
-    // The SDK target is dropped while the move runs.
+    // The SDK target is dropped while the move runs, with one warning per move.
     let elsewhere = target(head_pose(0.0, 0.0, 0.0, 0.0, 0.0, -20.0), 0.0, ANTENNAS);
     set_target(&e, &elsewhere);
+    set_target(&e, &elsewhere);
+    assert_eq!(warnings(), 1, "one warning per move, not per target");
     assert_eq!(
         moves.push(gst::Buffer::from_slice(bytes(&step2))),
         Ok(gst::FlowSuccess::Ok)

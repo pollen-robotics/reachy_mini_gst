@@ -60,6 +60,8 @@ struct Inputs {
     move_latest: Option<Target>,
     /// The move pad reached EOS: the move is over even if still linked.
     move_eos: bool,
+    /// The running move already warned about ignored targets.
+    warned: bool,
     aim: Option<Pose>,
     weight: f64,
     offsets: [f64; 6],
@@ -170,6 +172,7 @@ impl Mix {
         let mut inputs = self.inputs.lock().unwrap();
         inputs.move_eos = false;
         inputs.move_latest = None;
+        inputs.warned = false;
         gst::debug!(CAT, imp = self, "Move started");
     }
 
@@ -325,6 +328,15 @@ impl ObjectImpl for Mix {
                         "{} ignored: a move is running",
                         pspec.name()
                     );
+                    // Once per move: a 50 Hz set_target stream would flood the bus.
+                    if !std::mem::replace(&mut inputs.warned, true) {
+                        drop(inputs);
+                        gst::element_imp_warning!(
+                            self,
+                            gst::CoreError::Failed,
+                            ["Targets ignored while a move runs"]
+                        );
+                    }
                     return;
                 }
                 // set_target: each part updates on its own, the rest is kept.
