@@ -334,7 +334,7 @@ impl ObjectImpl for Mix {
                         gst::element_imp_warning!(
                             self,
                             gst::CoreError::Failed,
-                            ["Targets ignored while a move runs"]
+                            ("Targets ignored while a move runs")
                         );
                     }
                     return;
