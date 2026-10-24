@@ -19,6 +19,8 @@ filesrc location=wake-mini-up.json ! reachymoveparse ! reachyinterp ! reachyik !
 | `reachyminisink` | Writes goals to the motors. `mode` is the daemon's motor control mode: `enabled` pins the goals to the present pose and turns torque on (`enable_motors`, no snap), `disabled` turns torque off and ignores goals. Mode changes and `set-torque-ids` (an action signal with motor names) go to the bus right away, answered by a `reachyminisink-mode` or `reachyminisink-torque` message (`ok`, `error`). Writes failing for a second are fatal. Torque is left as it is on stop: lowering the head is the application's job (`goto_sleep`). |
 | `reachyminisrc` | Live source: the 9 present joint positions, `rate` times a second (default 50), stamped at the middle of the read; reports one read of latency (2 ms, raised with a LATENCY message if a read takes longer). Shares the serial connection with a `reachyminisink` on the same port through a `reachy-mini.motor-bus` GstContext (the bus is half-duplex and opened exclusively); alone, it opens the port and only reads. Carries `RobotBackend`'s housekeeping: a second without a read is fatal, a `reachyminisrc-stats` message every second (mean frequency, max interval, errors), and one motor's hardware error register every fifth tick, posting a warning per faulty motor. |
 | `reachyfk` | Joints in, head pose, body yaw and antennas out: the daemon's `AnalyticalKinematics.fk`, warm-started from the previous pose like the robot backend's loop. |
+| `reachyimusrc` | Live source: the Wireless's BMI088 IMU over i2c-dev (`device`, default `/dev/i2c-4`), `rate` times a second (default 50), set up as Pollen's `bmi088` library does (±3 g, ±500 °/s, 100 Hz). Each buffer: acceleration (m/s²), angular rate (rad/s), temperature (°C), stamped at the middle of the read on the pipeline clock. A failed read is skipped with one warning per failing streak, never an error. `mock` stands for a robot at rest. The datasheet's signed temperature (the library reads ~279 °C below 23 °C). |
+| `reachymadgwick` | IMU readings in, the same plus the orientation quaternion (w first) out: ahrs' Madgwick `updateIMU` (`gain` 0.033), as the daemon's `bmi088.get_quat` runs it, equal to it within 1e-12 (`scripts/imu_ref.py`). Steps by the time between buffer timestamps rather than a nominal 20 ms. |
 
 `tests/wake_up.json` is the daemon's `wake_up` motion (lift, pause, 20° roll
 nod, back) as a recorded move, generated from `GotoMove` by
@@ -40,8 +42,10 @@ gst-launch-1.0 -e concat name=c ! reachyik ! reachyminisink serial-port=<motor b
 ```
 
 Caps: `application/x-reachy-target` (19 f64: 4x4 head pose row-major, body
-yaw, antennas) and `application/x-reachy-joints` (9 f64: body yaw, stewart
-1-6, antennas), little-endian.
+yaw, antennas), `application/x-reachy-joints` (9 f64: body yaw, stewart
+1-6, antennas), `application/x-reachy-imu` (7 f64: acceleration xyz m/s²,
+angular rate xyz rad/s, temperature °C) and `application/x-reachy-imu-orientation`
+(the same 7, then the quaternion w, x, y, z), little-endian.
 
 Depends on local `optional-python` branches of `reachy_mini_rust_kinematics`
 and `reachy_mini_motor_controller`, which make pyo3 optional.

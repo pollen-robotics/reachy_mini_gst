@@ -6,6 +6,7 @@
 
 use gst::glib;
 
+mod bmi088;
 mod camera;
 mod kinematics;
 pub mod mockbus;
@@ -15,7 +16,9 @@ mod reachyfacetrack;
 mod reachyfk;
 mod reachygoto;
 mod reachyik;
+mod reachyimusrc;
 mod reachyinterp;
+mod reachymadgwick;
 mod reachyminisink;
 mod reachyminisrc;
 mod reachymix;
@@ -29,6 +32,12 @@ pub const TARGET_LEN: usize = 19;
 /// Body yaw, stewart 1..6, antennas [right, left]: 9 f64 LE (motor bus order).
 pub const JOINTS_CAPS: &str = "application/x-reachy-joints";
 pub const JOINTS_LEN: usize = 9;
+/// Acceleration xyz (m/s²), angular rate xyz (rad/s), temperature (°C): 7 f64 LE.
+pub const IMU_CAPS: &str = "application/x-reachy-imu";
+pub const IMU_LEN: usize = 7;
+/// The IMU's 7 values, then the orientation quaternion (w, x, y, z): 11 f64 LE.
+pub const IMU_ORIENTATION_CAPS: &str = "application/x-reachy-imu-orientation";
+pub const IMU_ORIENTATION_LEN: usize = 11;
 
 pub(crate) fn to_bytes(values: &[f64]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
@@ -48,6 +57,8 @@ fn plugin_init(plugin: &gst::Plugin) -> Result<(), glib::BoolError> {
     reachyminisrc::register(plugin)?;
     reachyfk::register(plugin)?;
     reachymix::register(plugin)?;
+    reachyimusrc::register(plugin)?;
+    reachymadgwick::register(plugin)?;
     yunettensordec::register(plugin)?;
     reachyfacetrack::register(plugin)
 }

@@ -24,6 +24,7 @@ reachy-mini-motor-controller = { path = "../reachy_mini_motor_controller/reachy_
 
 [dev-dependencies]
 gst-check = { package = "gstreamer-check", version = "0.25", features = ["v1_18"] }
+gst-app = { package = "gstreamer-app", version = "0.25" }
 
 [build-dependencies]
 gst-plugin-version-helper = "0.8"
