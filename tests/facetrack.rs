@@ -43,6 +43,17 @@ fn init() {
     });
 }
 
+/// Releases the next tick and waits until it is done (the task waits on the
+/// clock again), then takes what it pushed, if anything.
+fn tick(h: &mut gst_check::Harness) -> Option<gst::Buffer> {
+    assert!(h.crank_single_clock_wait().is_ok(), "the tick never waited");
+    assert!(
+        h.wait_for_clock_id_waits(1, 5).is_ok(),
+        "the tick never came back"
+    );
+    h.try_pull()
+}
+
 /// Video in on `sink`, targets out of `src`; `pose` left for the test.
 fn harness() -> (gst::Element, gst_check::Harness) {
     let e = gst::ElementFactory::make("reachyfacetrack")
@@ -130,8 +141,23 @@ fn ticks_at_50hz_like_python_head_tracking() {
             assert_eq!(h.push(frame(next_frame, &faces)), Ok(gst::FlowSuccess::Ok));
             next_frame += 1;
         }
-        assert!(h.crank_single_clock_wait().is_ok(), "tick {j} never waited");
-        let buf = h.pull().expect("target");
+        // Nothing before the first face, as Python's aim is None until then;
+        // the head (fed back as measured) stays at identity meanwhile.
+        let Some(buf) = tick(&mut h) else {
+            let mut still = gst::Buffer::from_slice(
+                identity
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<u8>>(),
+            );
+            still
+                .get_mut()
+                .unwrap()
+                .set_pts(gst::ClockTime::from_nseconds(j * TICK_NS));
+            assert_eq!(poses.push(still), Ok(gst::FlowSuccess::Ok));
+            out.push(None);
+            continue;
+        };
         assert_eq!(
             buf.pts(),
             Some(gst::ClockTime::from_nseconds(j * TICK_NS)),
@@ -139,35 +165,78 @@ fn ticks_at_50hz_like_python_head_tracking() {
         );
         assert_eq!(poses.push(buf.copy()), Ok(gst::FlowSuccess::Ok));
         let map = buf.map_readable().unwrap();
-        out.push(
+        out.push(Some(
             map.as_chunks::<8>()
                 .0
                 .iter()
                 .map(|c| f64::from_le_bytes(*c))
                 .collect::<Vec<_>>(),
-        );
+        ));
     }
 
-    for (j, expected) in PYTHON_AIM {
-        for (i, (a, b)) in out[j as usize - 1].iter().zip(expected).enumerate() {
+    // Ticks 1 and 2 come before the first frame arrives (60 ms late): the
+    // script's identity there is the commanded pose, with no aim yet.
+    assert!(out[0].is_none() && out[1].is_none(), "aim before any face");
+    for (j, expected) in PYTHON_AIM.iter().filter(|(j, _)| *j > 2) {
+        let got = out[*j as usize - 1]
+            .as_ref()
+            .expect("an aim once a face was seen");
+        for (i, (a, b)) in got.iter().zip(expected).enumerate() {
             assert!((a - b).abs() < 1e-9, "tick {j} value {i}: {a} != {b}");
         }
     }
 }
 
-/// With no video at all, targets still come out every 20 ms.
+/// Without a face the tick keeps its pace but pushes nothing: the head
+/// stays whoever else's, as in Python before a first target.
 #[test]
-fn keeps_ticking_without_frames() {
+fn pushes_nothing_before_a_face() {
     init();
     let (_e, mut h) = harness();
     h.use_testclock();
     h.set_src_caps_str("video/x-raw,format=GRAY8,width=320,height=180,framerate=30/1");
     h.play();
-    for j in 1..=10u64 {
-        assert!(h.crank_single_clock_wait().is_ok());
-        let buf = h.pull().expect("target");
-        assert_eq!(buf.pts(), Some(gst::ClockTime::from_nseconds(j * TICK_NS)));
+    for _ in 1..=10u64 {
+        assert!(tick(&mut h).is_none());
     }
+}
+
+/// Each frame posts what was seen: Backend.set_tracking_face's FaceTarget.
+#[test]
+fn posts_the_tracked_face() {
+    use gst::prelude::*;
+    init();
+    let (e, mut h) = harness();
+    let bus = gst::Bus::new();
+    e.set_bus(Some(&bus));
+    h.set_src_caps_str("video/x-raw,format=GRAY8,width=320,height=180,framerate=30/1");
+    let faces = || {
+        std::iter::from_fn(|| bus.pop_filtered(&[gst::MessageType::Element]))
+            .filter_map(|m| m.structure().map(|s| s.to_owned()))
+            .filter(|s| s.name() == "reachyfacetrack-face")
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(h.push(frame(3, &[(160, 90, 40)])), Ok(gst::FlowSuccess::Ok));
+    let seen = faces();
+    assert_eq!(seen.len(), 1);
+    let s = &seen[0];
+    assert!(s.get::<bool>("detected").unwrap());
+    // The nose at the image centre, eyes level.
+    assert!(s.get::<f64>("x").unwrap().abs() < 0.01 && s.get::<f64>("y").unwrap().abs() < 0.01);
+    assert_eq!(s.get::<f64>("roll").unwrap(), 0.0);
+    assert_eq!(
+        s.get::<gst::ClockTime>("captured").unwrap(),
+        gst::ClockTime::from_nseconds(3 * FRAME_NS)
+    );
+    // A face too small to acquire: seen as no face, without coordinates.
+    let (e2, mut h2) = harness();
+    let bus2 = gst::Bus::new();
+    e2.set_bus(Some(&bus2));
+    h2.set_src_caps_str("video/x-raw,format=GRAY8,width=320,height=180,framerate=30/1");
+    assert_eq!(h2.push(frame(0, &[(160, 90, 4)])), Ok(gst::FlowSuccess::Ok));
+    let m = bus2.pop_filtered(&[gst::MessageType::Element]).unwrap();
+    let s = m.structure().unwrap();
+    assert!(!s.get::<bool>("detected").unwrap() && !s.has_field("x"));
 }
 
 #[test]
@@ -239,8 +308,7 @@ fn follows_measured_pose() {
             );
             next_frame += 1;
         }
-        assert!(h.crank_single_clock_wait().is_ok());
-        let buf = h.pull().expect("target");
+        let Some(buf) = tick(&mut h) else { continue };
         let map = buf.map_readable().unwrap();
         last = map
             .as_chunks::<8>()

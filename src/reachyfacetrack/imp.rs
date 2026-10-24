@@ -14,6 +14,13 @@
 //!   aim 15% toward the target, and pushes one target stamped with the tick
 //!   time. Camera rate and inference stalls never slow the output down.
 //!
+//! Nothing is pushed until a first face gives a target; the aim then starts
+//! from the latest measured pose, as Python's starts from the current head
+//! pose. Each frame posts a `reachyfacetrack-face` element message with what
+//! was seen (`detected`; `x`, `y` the filtered nose in [-1, 1] and `roll`
+//! the eye line when it was; `captured`, the frame's running time): the
+//! daemon's `get_tracked_face`.
+//!
 //! The look-at starts from the head pose when the frame was captured, as in
 //! reachy_mini #1396: frames are 50-150 ms old when a tick takes them, and
 //! the head may have turned meanwhile. That pose is the measured one from
@@ -61,6 +68,8 @@ const POSE_HISTORY: gst::ClockTime = gst::ClockTime::from_seconds(1);
 struct Face {
     bbox: [f64; 4],
     nose: [f64; 2],
+    /// to_observation's roll: the eye line's angle, if both eyes were found.
+    roll: Option<f64>,
 }
 
 impl Face {
@@ -230,20 +239,12 @@ struct Observation {
 }
 
 /// Control side: what the 50 Hz tick owns.
+#[derive(Default)]
 struct Control {
-    aim: Pose,
+    /// None until the first target, as Python's `_tracking_aim`.
+    aim: Option<Pose>,
     target: Option<Pose>,
     last_seen: Option<gst::ClockTime>,
-}
-
-impl Default for Control {
-    fn default() -> Self {
-        Self {
-            aim: IDENTITY,
-            target: None,
-            last_seen: None,
-        }
-    }
 }
 
 /// The pose at time `t` in a (time, pose) history, interpolated between
@@ -277,15 +278,17 @@ struct Measured {
 }
 
 impl Control {
-    /// step_head_tracking at tick time `now`, with the latest observation and
-    /// the measured head pose at its capture.
+    /// step_head_tracking at tick time `now`, with the latest observation,
+    /// the measured head pose at its capture and the latest measured one.
+    /// Ok(None) while there is no target yet; Err on a degenerate pose.
     fn step(
         &mut self,
         observation: Option<Observation>,
         measured: Option<Pose>,
+        latest: Option<Pose>,
         now: gst::ClockTime,
         camera: Option<Camera>,
-    ) -> Option<Pose> {
+    ) -> Result<Option<Pose>, ()> {
         // set_tracking_face, from the head pose when the frame was captured,
         // not now: the head may have turned since, and using the current pose
         // counts that turn twice (reachy_mini #1396).
@@ -296,7 +299,7 @@ impl Control {
             let u = (center[0] + 1.0) * 0.5 * (w - 1.0).max(1.0);
             let v = (center[1] + 1.0) * 0.5 * (h - 1.0).max(1.0);
             let look = look_at_image_pose(u, v, &camera, &head);
-            let [roll, pitch, yaw] = as_euler_xyz(&from_matrix(rotation(&look))?);
+            let [roll, pitch, yaw] = as_euler_xyz(&from_matrix(rotation(&look)).ok_or(())?);
             let trimmed = from_euler_xyz(roll, pitch + camera.pitch_trim, yaw);
             self.target = Some(compose(&trimmed, [look[3], look[7], look[11]]));
             self.last_seen = Some(now);
@@ -307,10 +310,13 @@ impl Control {
         {
             self.target = Some(IDENTITY);
         }
-        if let Some(target) = self.target {
-            self.aim = linear_pose_interpolation(&self.aim, &target, AIM_ALPHA, false)?;
-        }
-        Some(self.aim)
+        let Some(target) = self.target else {
+            return Ok(None);
+        };
+        let from = self.aim.or(latest).unwrap_or(IDENTITY);
+        let aim = linear_pose_interpolation(&from, &target, AIM_ALPHA, false).ok_or(())?;
+        self.aim = Some(aim);
+        Ok(Some(aim))
     }
 }
 
@@ -323,13 +329,14 @@ pub struct FaceTrack {
     measured: Mutex<Measured>,
     control: Mutex<Control>,
     ticker: Ticker,
-    quarks: [glib::Quark; 2],
+    /// face, nose, right-eye, left-eye.
+    quarks: [glib::Quark; 4],
 }
 
 impl FaceTrack {
     /// Faces and their noses from yunettensordec's relation meta.
     fn faces(&self, buffer: &gst::BufferRef) -> Vec<Face> {
-        let [face_q, nose_q] = self.quarks;
+        let [face_q, nose_q, right_q, left_q] = self.quarks;
         let Some(meta) = buffer.meta::<gst_analytics::AnalyticsRelationMeta>() else {
             return Vec::new();
         };
@@ -339,20 +346,26 @@ impl FaceTrack {
                 continue;
             }
             let Ok(l) = od.location() else { continue };
-            let nose = meta
-                .iter_direct_related::<gst_analytics::AnalyticsODMtd>(
+            let point = |q: glib::Quark| {
+                meta.iter_direct_related::<gst_analytics::AnalyticsODMtd>(
                     od.id(),
                     gst_analytics::RelTypes::CONTAIN,
                 )
-                .find(|p| p.obj_type() == Some(nose_q))
-                .and_then(|p| p.location().ok());
-            let Some(nose) = nose else {
+                .find(|p| p.obj_type() == Some(q))
+                .and_then(|p| p.location().ok())
+                .map(|l| [f64::from(l.x), f64::from(l.y)])
+            };
+            let Some(nose) = point(nose_q) else {
                 gst::warning!(CAT, imp = self, "Face without a nose, ignored");
                 continue;
             };
+            let roll = point(right_q)
+                .zip(point(left_q))
+                .map(|(r, l)| (l[1] - r[1]).atan2(l[0] - r[0]));
             faces.push(Face {
                 bbox: [l.x.into(), l.y.into(), l.w.into(), l.h.into()],
-                nose: [nose.x.into(), nose.y.into()],
+                nose,
+                roll,
             });
         }
         faces
@@ -381,6 +394,22 @@ impl FaceTrack {
             "{} faces, tracking {:?}",
             faces.len(),
             d.tracker.center
+        );
+        drop(d);
+        // set_tracking_face's FaceTarget, for the application.
+        let mut s = gst::Structure::builder("reachyfacetrack-face")
+            .field("detected", center.is_some())
+            .field("captured", captured.unwrap_or(gst::ClockTime::ZERO));
+        if let Some([x, y]) = center {
+            s = s.field("x", x).field("y", y);
+            if let Some(roll) = tracked.and_then(|f| f.roll) {
+                s = s.field("roll", roll);
+            }
+        }
+        let _ = self.obj().post_message(
+            gst::message::Element::builder(s.build())
+                .src(&*self.obj())
+                .build(),
         );
         Ok(gst::FlowSuccess::Ok)
     }
@@ -490,22 +519,30 @@ impl FaceTrack {
                     let mut d = self.detection.lock().unwrap();
                     (d.pending.take(), d.camera.clone())
                 };
-                let measured = observation.and_then(|o| o.captured).and_then(|t| {
+                let (measured, latest) = {
                     let m = self.measured.lock().unwrap();
-                    pose_at(&m.history, t)
-                });
-                let step = self
-                    .control
-                    .lock()
-                    .unwrap()
-                    .step(observation, measured, now, frame);
-                let Some(aim) = step else {
-                    gst::element_imp_error!(
-                        self,
-                        gst::StreamError::Failed,
-                        ["Degenerate head pose"]
-                    );
-                    return Tick::Error;
+                    let at_capture = observation
+                        .and_then(|o| o.captured)
+                        .and_then(|t| pose_at(&m.history, t));
+                    (at_capture, m.history.back().map(|&(_, pose)| pose))
+                };
+                let step =
+                    self.control
+                        .lock()
+                        .unwrap()
+                        .step(observation, measured, latest, now, frame);
+                let aim = match step {
+                    Ok(Some(aim)) => aim,
+                    // No face yet: the head stays the application's.
+                    Ok(None) => return Tick::Skip,
+                    Err(()) => {
+                        gst::element_imp_error!(
+                            self,
+                            gst::StreamError::Failed,
+                            ["Degenerate head pose"]
+                        );
+                        return Tick::Error;
+                    }
                 };
                 let mut target = vec![0.0; TARGET_LEN];
                 target[..16].copy_from_slice(&aim);
@@ -580,7 +617,7 @@ impl ObjectSubclass for FaceTrack {
             measured: Mutex::default(),
             control: Mutex::default(),
             ticker: Ticker::new(TICK),
-            quarks: [glib::Quark::from_str("face"), glib::Quark::from_str("nose")],
+            quarks: ["face", "nose", "right-eye", "left-eye"].map(glib::Quark::from_str),
         }
     }
 }
