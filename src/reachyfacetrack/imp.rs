@@ -16,7 +16,7 @@
 //!
 //! Nothing is pushed until a first face gives a target; the aim then starts
 //! from the latest measured pose, as Python's starts from the current head
-//! pose. Each frame posts a `reachyfacetrack-face` element message with what
+//! pose. A flush on the video pad starts tracking over (no face, no aim). Each frame posts a `reachyfacetrack-face` element message with what
 //! was seen (`detected`; `x`, `y` the filtered nose in [-1, 1] and `roll`
 //! the eye line when it was; `captured`, the frame's running time): the
 //! daemon's `get_tracked_face`.
@@ -497,7 +497,21 @@ impl FaceTrack {
                 true
             }
             EventView::StreamStart(_) => true,
-            EventView::FlushStart(_) | EventView::FlushStop(_) => true,
+            EventView::FlushStart(_) => true,
+            // A fresh start, as Python's new FaceTracker on each enable: the
+            // tracked face, its filter and the aim go; the camera and the
+            // measured poses stay.
+            EventView::FlushStop(_) => {
+                {
+                    let mut d = self.detection.lock().unwrap();
+                    d.tracker = Tracker::default();
+                    d.filter.reset();
+                    d.pending = None;
+                }
+                *self.control.lock().unwrap() = Control::default();
+                gst::debug!(CAT, imp = self, "Flushed: tracking starts over");
+                true
+            }
             EventView::Eos(_) => {
                 // The tick task forwards it, so the pipeline ends with -e.
                 self.detection.lock().unwrap().eos = true;

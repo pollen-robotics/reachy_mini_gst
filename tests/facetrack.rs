@@ -322,3 +322,35 @@ fn follows_measured_pose() {
         assert!((a - b).abs() < 1e-6, "value {i}: {a} != {b}");
     }
 }
+
+/// A flush on the video pad starts over: the aim goes, nothing is pushed
+/// until the next face.
+#[test]
+fn a_flush_starts_tracking_over() {
+    init();
+    let (e, mut h) = harness();
+    let mut poses = gst_check::Harness::with_element(&e, Some("pose"), None);
+    poses.set_src_caps_str("application/x-reachy-target");
+    let mut identity = [0.0f64; 19];
+    for i in [0, 5, 10, 15] {
+        identity[i] = 1.0;
+    }
+    let mut pose = gst::Buffer::from_slice(
+        identity
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<u8>>(),
+    );
+    pose.get_mut().unwrap().set_pts(gst::ClockTime::ZERO);
+    assert_eq!(poses.push(pose), Ok(gst::FlowSuccess::Ok));
+    h.use_testclock();
+    h.set_src_caps_str("video/x-raw,format=GRAY8,width=320,height=180,framerate=30/1");
+    h.play();
+    assert_eq!(h.push(frame(0, &[(166, 52, 40)])), Ok(gst::FlowSuccess::Ok));
+    assert!(tick(&mut h).is_some(), "a face gives an aim");
+    assert!(h.push_event(gst::event::FlushStart::new()));
+    assert!(h.push_event(gst::event::FlushStop::new(false)));
+    for _ in 0..5 {
+        assert!(tick(&mut h).is_none(), "no aim after the flush");
+    }
+}
