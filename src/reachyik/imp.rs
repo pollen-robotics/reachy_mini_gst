@@ -2,11 +2,14 @@
 
 //! Head/antenna targets in, motor joint goals out.
 //!
-//! Mirrors the daemon's `AnalyticalKinematics.ik` with automatic body yaw.
+//! Mirrors the daemon's `AnalyticalKinematics.ik`: with automatic body yaw
+//! (the default) the body turns to keep the head within reach; without it
+//! (set_automatic_body_yaw false) the body stays at the target's yaw.
 
 use std::sync::{LazyLock, Mutex};
 
 use gst::glib;
+use gst::prelude::*;
 use gst::subclass::prelude::*;
 use gst_base::subclass::prelude::*;
 use nalgebra::Matrix4;
@@ -28,15 +31,26 @@ const MAX_RELATIVE_YAW_DEG: f64 = 65.0;
 const MAX_BODY_YAW_DEG: f64 = 160.0;
 
 /// None when the pose is out of reach (IK yields NaN).
-fn solve(kin: &mut Kinematics, head_z_offset: f64, target: &[f64]) -> Option<[f64; JOINTS_LEN]> {
+fn solve(
+    kin: &mut Kinematics,
+    head_z_offset: f64,
+    automatic_body_yaw: bool,
+    target: &[f64],
+) -> Option<[f64; JOINTS_LEN]> {
     let mut pose = Matrix4::from_row_slice(&target[..16]);
     pose[(2, 3)] += head_z_offset;
-    let joints = kin.inverse_kinematics_safe(
-        pose,
-        Some(target[16]),
-        Some(MAX_RELATIVE_YAW_DEG.to_radians()),
-        Some(MAX_BODY_YAW_DEG.to_radians()),
-    );
+    let joints = if automatic_body_yaw {
+        kin.inverse_kinematics_safe(
+            pose,
+            Some(target[16]),
+            Some(MAX_RELATIVE_YAW_DEG.to_radians()),
+            Some(MAX_BODY_YAW_DEG.to_radians()),
+        )
+    } else {
+        let mut joints = vec![target[16]];
+        joints.extend(kin.inverse_kinematics(pose, Some(target[16])));
+        joints
+    };
     if joints.iter().any(|j| j.is_nan()) {
         return None;
     }
@@ -49,6 +63,7 @@ fn solve(kin: &mut Kinematics, head_z_offset: f64, target: &[f64]) -> Option<[f6
 pub struct Ik {
     kin: Mutex<Kinematics>,
     head_z_offset: f64,
+    automatic_body_yaw: Mutex<bool>,
 }
 
 #[glib::object_subclass]
@@ -62,11 +77,43 @@ impl ObjectSubclass for Ik {
         Self {
             kin: Mutex::new(kin),
             head_z_offset,
+            automatic_body_yaw: Mutex::new(true),
         }
     }
 }
 
-impl ObjectImpl for Ik {}
+impl ObjectImpl for Ik {
+    fn properties() -> &'static [glib::ParamSpec] {
+        static PROPERTIES: LazyLock<Vec<glib::ParamSpec>> = LazyLock::new(|| {
+            vec![
+                glib::ParamSpecBoolean::builder("automatic-body-yaw")
+                    .nick("Automatic body yaw")
+                    .blurb("Turn the body to keep the head within reach, else keep the target's body yaw")
+                    .default_value(true)
+                    .mutable_playing()
+                    .build(),
+            ]
+        });
+        PROPERTIES.as_ref()
+    }
+
+    fn set_property(&self, _id: usize, value: &glib::Value, pspec: &glib::ParamSpec) {
+        match pspec.name() {
+            "automatic-body-yaw" => {
+                *self.automatic_body_yaw.lock().unwrap() =
+                    value.get().expect("type checked upstream")
+            }
+            _ => unimplemented!(),
+        }
+    }
+
+    fn property(&self, _id: usize, pspec: &glib::ParamSpec) -> glib::Value {
+        match pspec.name() {
+            "automatic-body-yaw" => self.automatic_body_yaw.lock().unwrap().to_value(),
+            _ => unimplemented!(),
+        }
+    }
+}
 
 impl GstObjectImpl for Ik {}
 
@@ -178,7 +225,13 @@ impl BaseTransformImpl for Ik {
             return Err(gst::FlowError::Error);
         }
 
-        let Some(joints) = solve(&mut self.kin.lock().unwrap(), self.head_z_offset, &target) else {
+        let automatic = *self.automatic_body_yaw.lock().unwrap();
+        let Some(joints) = solve(
+            &mut self.kin.lock().unwrap(),
+            self.head_z_offset,
+            automatic,
+            &target,
+        ) else {
             // The daemon keeps the previous goal on IK failure; dropping does the same.
             gst::warning!(
                 CAT,

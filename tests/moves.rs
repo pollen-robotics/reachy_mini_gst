@@ -128,6 +128,32 @@ fn unreachable_frame_is_dropped() {
     assert_eq!(pts, [0, 1000]);
 }
 
+#[test]
+fn without_automatic_body_yaw_the_body_keeps_its_target() {
+    // scripts/ik_ref.py's last case: head yawed 80 deg, 1 cm up, body 0.
+    #[rustfmt::skip]
+    const FIXED_REF: [f64; 7] = [0.0, 1.4940499092705188, -1.0441728298066801, 1.494040096176947, -1.0441608463697523, 1.4940369738549335, -1.0441657451842832];
+    let (c, s) = (80f64.to_radians().cos(), 80f64.to_radians().sin());
+    let json = format!(
+        r#"{{"time":[0],"set_target_data":[{{"head":[[{c},{},0,0],[{s},{c},0,0],[0,0,1,0.01],[0,0,0,1]],"antennas":[0,0],"body_yaw":0}}]}}"#,
+        -s
+    );
+    let fixed = pull_all(&mut play(
+        "reachymoveparse ! reachyik automatic-body-yaw=false",
+        json.as_bytes(),
+    ));
+    for (j, (a, b)) in fixed[0].1.iter().zip(FIXED_REF).enumerate() {
+        assert!((a - b).abs() < 1e-9, "joint {j}: {a} vs {b}");
+    }
+    let automatic = pull_all(&mut play("reachymoveparse ! reachyik", json.as_bytes()));
+    // Python: 15 deg, the head can't turn more than 65 deg past the body.
+    assert!(
+        (automatic[0].1[0] - 15f64.to_radians()).abs() < 1e-3,
+        "by default the body turns with the head: {}",
+        automatic[0].1[0]
+    );
+}
+
 /// Python's RecordedMove.evaluate at k / 50 s (scripts/interp_ref.py):
 /// head row-major x16, body yaw, antennas.
 #[rustfmt::skip]
