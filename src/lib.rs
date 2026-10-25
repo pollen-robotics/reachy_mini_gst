@@ -23,6 +23,7 @@ mod reachyminisink;
 mod reachyminisrc;
 mod reachymix;
 mod reachymoveparse;
+mod reachywobble;
 mod ticker;
 mod yunettensordec;
 
@@ -38,6 +39,10 @@ pub const IMU_LEN: usize = 7;
 /// The IMU's 7 values, then the orientation quaternion (w, x, y, z): 11 f64 LE.
 pub const IMU_ORIENTATION_CAPS: &str = "application/x-reachy-imu-orientation";
 pub const IMU_ORIENTATION_LEN: usize = 11;
+/// Head offsets added to the target, set_speech_offsets' order: x, y, z (m),
+/// roll, pitch, yaw (rad): 6 f64 LE.
+pub const SPEECH_OFFSETS_CAPS: &str = "application/x-reachy-speech-offsets";
+pub const SPEECH_OFFSETS_LEN: usize = 6;
 
 pub(crate) fn to_bytes(values: &[f64]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
@@ -58,6 +63,7 @@ fn plugin_init(plugin: &gst::Plugin) -> Result<(), glib::BoolError> {
     reachyfk::register(plugin)?;
     reachymix::register(plugin)?;
     reachyimusrc::register(plugin)?;
+    reachywobble::register(plugin)?;
     reachymadgwick::register(plugin)?;
     yunettensordec::register(plugin)?;
     reachyfacetrack::register(plugin)
