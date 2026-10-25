@@ -11,6 +11,16 @@
 // table handed to the plugin wraps CreateSession to use ORT_SHIM_THREADS
 // intra-op threads (default 1, as the daemon's FaceDetector), one inter-op
 // thread, and no spinning. ORT_SHIM_THREADS=0 keeps ONNX Runtime's defaults.
+//
+// ORT_SHIM_XNNPACK=<n> also registers the XNNPACK execution provider, with
+// n threads of its own (the plugin's providers are CPU and CUDA only). Nodes
+// go to providers in registration order and the plugin registers the CPU one
+// before creating the session, so XNNPACK goes in just before that call. It
+// needs an ONNX Runtime built with --use_xnnpack (../ort-xnnpack); without
+// one the session logs why and stays on the CPU provider.
+//
+// ORT_SHIM_VERBOSE=1 logs at ONNX Runtime's verbose level (the plugin asks
+// for warnings), node placements included: which provider runs what.
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <pthread.h>
@@ -65,15 +75,47 @@ static void limit_threads(const OrtSessionOptions *options) {
     fprintf(stderr, "ort_shim: %d intra-op thread(s), no spinning\n", threads);
 }
 
+static void add_xnnpack(const OrtSessionOptions *options) {
+    const char *env = getenv("ORT_SHIM_XNNPACK");
+    int threads = env ? atoi(env) : 0;
+    if (threads <= 0)
+        return;
+    char n[16];
+    snprintf(n, sizeof n, "%d", threads);
+    const char *keys[] = {"intra_op_num_threads"};
+    const char *values[] = {n};
+    OrtStatus *status = real_api->SessionOptionsAppendExecutionProvider(
+        (OrtSessionOptions *)options, "XNNPACK", keys, values, 1);
+    if (!status)
+        fprintf(stderr, "ort_shim: XNNPACK provider, %d thread(s)\n", threads);
+    check(status, "XNNPACK provider");
+}
+
+static int verbose(void) {
+    const char *env = getenv("ORT_SHIM_VERBOSE");
+    return env && atoi(env) > 0;
+}
+
+static void configure(const OrtSessionOptions *options) {
+    limit_threads(options);
+    if (verbose())
+        check(real_api->SetSessionLogSeverityLevel((OrtSessionOptions *)options, ORT_LOGGING_LEVEL_VERBOSE),
+              "verbose session log");
+}
+
+static OrtStatus *ORT_API_CALL create_env(OrtLoggingLevel level, const char *logid, OrtEnv **out) {
+    return real_api->CreateEnv(verbose() ? ORT_LOGGING_LEVEL_VERBOSE : level, logid, out);
+}
+
 static OrtStatus *ORT_API_CALL create_session(const OrtEnv *env, const ORTCHAR_T *path,
                                               const OrtSessionOptions *options, OrtSession **out) {
-    limit_threads(options);
+    configure(options);
     return real_api->CreateSession(env, path, options, out);
 }
 
 static OrtStatus *ORT_API_CALL create_session_from_array(const OrtEnv *env, const void *data, size_t size,
                                                          const OrtSessionOptions *options, OrtSession **out) {
-    limit_threads(options);
+    configure(options);
     return real_api->CreateSessionFromArray(env, data, size, options, out);
 }
 
@@ -82,6 +124,7 @@ static void patch(void) {
     if (!real_api)
         return;
     patched = *real_api;
+    patched.CreateEnv = create_env;
     patched.CreateSession = create_session;
     patched.CreateSessionFromArray = create_session_from_array;
 }
@@ -104,6 +147,11 @@ const OrtApiBase *OrtGetApiBase(void) {
 }
 
 OrtStatus *OrtSessionOptionsAppendExecutionProvider_CPU(OrtSessionOptions *options, int use_arena) {
+    // Ahead of the CPU provider, or it claims every node first.
+    OrtGetApiBase();
+    pthread_once(&once, patch);
+    if (real_api)
+        add_xnnpack(options);
     return ((OrtStatus * (*)(OrtSessionOptions *, int))
                 target("OrtSessionOptionsAppendExecutionProvider_CPU"))(options, use_arena);
 }

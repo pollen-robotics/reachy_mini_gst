@@ -32,4 +32,9 @@ export ORT_SHIM_TARGET=/venvs/mini_daemon/lib/python3.12/site-packages/onnxrunti
 export GST_REGISTRY=/tmp/reachy_gst/registry.bin   # the default registry has the plugin blacklisted
 ```
 
+`ORT_SHIM_XNNPACK=<n>` puts the XNNPACK execution provider first, with `n`
+threads (onnxinference only offers CPU and CUDA). It needs an ONNX Runtime
+built with XNNPACK (`../ort-xnnpack`) as `ORT_SHIM_TARGET`; otherwise the
+session logs why and stays on the CPU provider.
+
 The real fix is an ONNX Runtime built for ARMv8.0 in the OS image.
