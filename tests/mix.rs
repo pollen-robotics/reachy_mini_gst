@@ -198,6 +198,69 @@ fn aim_pad_blends_like_the_property() {
     assert_close(&tick(&mut h)[..17], expected, case);
 }
 
+/// A source linked to a new `offsets_%u` pad, ready to push offsets.
+fn sway_pad(e: &gst::Element) -> (gst::Pad, gst::Pad) {
+    let sink = e.request_pad_simple("offsets_%u").unwrap();
+    let src = gst::Pad::builder(gst::PadDirection::Src).build();
+    src.link(&sink).unwrap();
+    src.set_active(true).unwrap();
+    src.push_event(gst::event::StreamStart::new("sway"));
+    src.push_event(gst::event::Caps::new(&gst::Caps::new_empty_simple(
+        "application/x-reachy-speech-offsets",
+    )));
+    src.push_event(gst::event::Segment::new(&gst::FormattedSegment::<
+        gst::ClockTime,
+    >::new()));
+    (src, sink)
+}
+
+fn sway(src: &gst::Pad, offsets: [f64; 6]) {
+    assert_eq!(
+        src.push(gst::Buffer::from_slice(bytes(&offsets))),
+        Ok(gst::FlowSuccess::Ok)
+    );
+}
+
+/// `offsets_%u` pads count while `wobble` is on, summed; a released pad's
+/// offsets go with it. Python's "target" (no offsets) and "offsets" cases.
+#[test]
+fn offsets_pads_sum_while_wobbling() {
+    let (e, mut h) = harness();
+    push_pose(
+        &mut h,
+        &target(head_pose(0.0, 0.0, 0.0, 0.0, 0.0, 0.0), 0.0, ANTENNAS),
+        0,
+    );
+    set_target(
+        &e,
+        &target(
+            head_pose(0.005, -0.003, 0.005, 5.0, -10.0, 15.0),
+            0.1,
+            ANTENNAS,
+        ),
+    );
+    let (still, with_offsets) = (&PYTHON[0], &PYTHON[3]);
+    assert_eq!((still.0, with_offsets.0), ("target", "offsets"));
+    let half = OFFSETS.map(|o| o / 2.0);
+
+    let (a, a_sink) = sway_pad(&e);
+    sway(&a, OFFSETS);
+    assert_close(&tick(&mut h)[..17], &still.1, "wobble off: ignored");
+    e.set_property("wobble", true);
+    assert_close(&tick(&mut h)[..17], &with_offsets.1, "one pad");
+
+    let (b, b_sink) = sway_pad(&e);
+    sway(&a, half);
+    sway(&b, half);
+    assert_close(&tick(&mut h)[..17], &with_offsets.1, "two pads, summed");
+
+    e.release_request_pad(&b_sink);
+    sway(&a, OFFSETS);
+    assert_close(&tick(&mut h)[..17], &with_offsets.1, "b released: a alone");
+    e.release_request_pad(&a_sink);
+    assert_close(&tick(&mut h)[..17], &still.1, "all released");
+}
+
 /// Until a target is set the tick emits nothing (the sink keeps its pinned
 /// goals). A partial first target merges into the measured pose; `pin`
 /// forgets the target, silencing the tick again.

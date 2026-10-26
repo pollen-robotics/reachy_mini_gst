@@ -15,7 +15,10 @@
 //! - `aim` pad or `tracking-aim` (same input, latest wins) + `tracking-weight`:
 //!   the face tracker's aim, blended into the head pose by weight; the pad
 //!   takes reachyfacetrack's targets from another pipeline (intersrc);
-//! - `speech-offsets`: the wobbler's 6-DOF offset, composed on top;
+//! - `speech-offsets` (set_speech_offsets) plus, while `wobble` is on, the
+//!   latest offsets of each `offsets_%u` request pad (a wobbler per sound or
+//!   client, from other pipelines): summed, composed on top; a released pad
+//!   takes its offsets with it;
 //! - `pose` pad: the measured pose, the base a partial first target (body
 //!   yaw alone, say) merges into.
 //!
@@ -34,7 +37,7 @@ use crate::pose::{
     IDENTITY, Pose, compose, compose_world_offset, from_euler_xyz, linear_pose_interpolation,
 };
 use crate::ticker::{self, Tick, Ticker};
-use crate::{TARGET_CAPS, TARGET_LEN, from_bytes};
+use crate::{SPEECH_OFFSETS_CAPS, SPEECH_OFFSETS_LEN, TARGET_CAPS, TARGET_LEN, from_bytes};
 
 static CAT: LazyLock<gst::DebugCategory> = LazyLock::new(|| {
     gst::DebugCategory::new(
@@ -66,6 +69,12 @@ struct Inputs {
     aim: Option<Pose>,
     weight: f64,
     offsets: [f64; 6],
+    /// The request pads' offsets count (set_wobbling).
+    wobble: bool,
+    /// Each `offsets_%u` pad's latest offsets, by pad name.
+    sways: Vec<(String, [f64; SPEECH_OFFSETS_LEN])>,
+    /// The next request pad's number.
+    next_sway: u32,
 }
 
 impl Inputs {
@@ -91,8 +100,14 @@ impl Inputs {
             let weight = self.weight.clamp(0.0, 1.0);
             head = linear_pose_interpolation(&head, aim, weight, false)?;
         }
-        if self.offsets.iter().any(|o| *o != 0.0) {
-            let [x, y, z, roll, pitch, yaw] = self.offsets;
+        let mut offsets = self.offsets;
+        if self.wobble {
+            for (_, sway) in &self.sways {
+                offsets.iter_mut().zip(sway).for_each(|(o, s)| *o += s);
+            }
+        }
+        if offsets.iter().any(|o| *o != 0.0) {
+            let [x, y, z, roll, pitch, yaw] = offsets;
             let offset = compose(&from_euler_xyz(roll, pitch, yaw), [x, y, z]);
             head = compose_world_offset(&head, &offset);
         }
@@ -135,6 +150,26 @@ impl Mix {
     fn aim_chain(&self, buffer: gst::Buffer) -> Result<gst::FlowSuccess, gst::FlowError> {
         let aim = parse_target(&buffer, "Aim")?;
         self.inputs.lock().unwrap().aim = Some(aim[..16].try_into().unwrap());
+        Ok(gst::FlowSuccess::Ok)
+    }
+
+    fn sway_chain(
+        &self,
+        pad: &gst::Pad,
+        buffer: gst::Buffer,
+    ) -> Result<gst::FlowSuccess, gst::FlowError> {
+        let map = buffer.map_readable().map_err(|_| gst::FlowError::Error)?;
+        let sway: [f64; SPEECH_OFFSETS_LEN] =
+            from_bytes(&map).try_into().map_err(|v: Vec<f64>| {
+                gst::warning!(CAT, obj = pad, "Offsets buffer holds {} values", v.len());
+                gst::FlowError::Error
+            })?;
+        let name = pad.name();
+        let mut inputs = self.inputs.lock().unwrap();
+        match inputs.sways.iter_mut().find(|(n, _)| *n == name) {
+            Some((_, latest)) => *latest = sway,
+            None => inputs.sways.push((name.to_string(), sway)),
+        }
         Ok(gst::FlowSuccess::Ok)
     }
 
@@ -317,6 +352,11 @@ impl ObjectImpl for Mix {
                     "speech-offsets",
                     "Head wobbler offsets <x, y, z (m), roll, pitch, yaw (rad)> composed in world frame",
                 ),
+                glib::ParamSpecBoolean::builder("wobble")
+                    .blurb("Add the offsets_%u pads' offsets (set_wobbling)")
+                    .default_value(false)
+                    .mutable_playing()
+                    .build(),
                 glib::ParamSpecBoolean::builder("move-running")
                     .blurb("A move source is linked and has not ended")
                     .flags(glib::ParamFlags::READABLE)
@@ -406,6 +446,7 @@ impl ObjectImpl for Mix {
                 };
             }
             "tracking-weight" => inputs.weight = value.get().expect("type checked upstream"),
+            "wobble" => inputs.wobble = value.get().expect("type checked upstream"),
             "speech-offsets" => match doubles(value).try_into() {
                 Ok(o) => inputs.offsets = o,
                 Err(v) => gst::warning!(
@@ -428,6 +469,7 @@ impl ObjectImpl for Mix {
             "tracking-aim" => array(inputs.aim.as_ref().map_or(&[][..], |a| &a[..])),
             "tracking-weight" => inputs.weight.to_value(),
             "speech-offsets" => array(&inputs.offsets),
+            "wobble" => inputs.wobble.to_value(),
             "move-running" => inputs.move_running(&self.movepad).to_value(),
             _ => unimplemented!(),
         }
@@ -470,10 +512,57 @@ impl ElementImpl for Mix {
                 pad("pose", gst::PadDirection::Sink),
                 pad("aim", gst::PadDirection::Sink),
                 pad("move", gst::PadDirection::Sink),
+                gst::PadTemplate::new(
+                    "offsets_%u",
+                    gst::PadDirection::Sink,
+                    gst::PadPresence::Request,
+                    &gst::Caps::new_empty_simple(SPEECH_OFFSETS_CAPS),
+                )
+                .unwrap(),
             ]
         });
 
         PAD_TEMPLATES.as_ref()
+    }
+
+    fn request_new_pad(
+        &self,
+        templ: &gst::PadTemplate,
+        _name: Option<&str>,
+        _caps: Option<&gst::Caps>,
+    ) -> Option<gst::Pad> {
+        let name = {
+            let mut inputs = self.inputs.lock().unwrap();
+            inputs.next_sway += 1;
+            format!("offsets_{}", inputs.next_sway)
+        };
+        let pad = gst::Pad::builder_from_template(templ)
+            .name(name.as_str())
+            .chain_function(|pad, parent, buffer| {
+                Mix::catch_panic_pad_function(
+                    parent,
+                    || Err(gst::FlowError::Error),
+                    |m| m.sway_chain(pad, buffer),
+                )
+            })
+            .event_function(|pad, parent, event| {
+                Mix::catch_panic_pad_function(parent, || false, |m| m.sink_event(pad, event))
+            })
+            .build();
+        pad.set_active(true).ok()?;
+        self.obj().add_pad(&pad).ok()?;
+        Some(pad)
+    }
+
+    fn release_pad(&self, pad: &gst::Pad) {
+        let name = pad.name();
+        self.inputs
+            .lock()
+            .unwrap()
+            .sways
+            .retain(|(n, _)| *n != name);
+        let _ = pad.set_active(false);
+        let _ = self.obj().remove_pad(pad);
     }
 
     fn change_state(
