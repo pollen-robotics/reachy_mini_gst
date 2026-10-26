@@ -157,6 +157,47 @@ fn composes_like_python() {
     }
 }
 
+/// The `aim` pad is the same input as `tracking-aim`: an aim pushed on it
+/// blends as Python's (the "blend" case above).
+#[test]
+fn aim_pad_blends_like_the_property() {
+    let (e, mut h) = harness();
+    push_pose(
+        &mut h,
+        &target(head_pose(0.0, 0.0, 0.0, 0.0, 0.0, 0.0), 0.0, ANTENNAS),
+        0,
+    );
+    set_target(
+        &e,
+        &target(
+            head_pose(0.005, -0.003, 0.005, 5.0, -10.0, 15.0),
+            0.1,
+            ANTENNAS,
+        ),
+    );
+    e.set_property("tracking-weight", 0.4f64);
+
+    let aim = gst::Pad::builder(gst::PadDirection::Src).build();
+    aim.link(&e.static_pad("aim").unwrap()).unwrap();
+    aim.set_active(true).unwrap();
+    aim.push_event(gst::event::StreamStart::new("aim"));
+    aim.push_event(gst::event::Caps::new(&gst::Caps::new_empty_simple(
+        "application/x-reachy-target",
+    )));
+    aim.push_event(gst::event::Segment::new(&gst::FormattedSegment::<
+        gst::ClockTime,
+    >::new()));
+    let pose = target(head_pose(0.0, 0.0, 0.0, 0.0, 5.0, 30.0), 0.0, [0.0; 2]);
+    assert_eq!(
+        aim.push(gst::Buffer::from_slice(bytes(&pose))),
+        Ok(gst::FlowSuccess::Ok)
+    );
+
+    let (case, expected) = &PYTHON[1];
+    assert_eq!(*case, "blend");
+    assert_close(&tick(&mut h)[..17], expected, case);
+}
+
 /// Until a target is set the tick emits nothing (the sink keeps its pinned
 /// goals). A partial first target merges into the measured pose; `pin`
 /// forgets the target, silencing the tick again.

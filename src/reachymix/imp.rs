@@ -12,8 +12,9 @@
 //! - `move` pad: a goto or a recorded move, a timed stream already paced
 //!   upstream; linked and not at EOS means "a move is running", and its last
 //!   value becomes the held target when it ends;
-//! - `tracking-aim` + `tracking-weight`: the face tracker's aim, blended into
-//!   the head pose by weight;
+//! - `aim` pad or `tracking-aim` (same input, latest wins) + `tracking-weight`:
+//!   the face tracker's aim, blended into the head pose by weight; the pad
+//!   takes reachyfacetrack's targets from another pipeline (intersrc);
 //! - `speech-offsets`: the wobbler's 6-DOF offset, composed on top;
 //! - `pose` pad: the measured pose, the base a partial first target (body
 //!   yaw alone, say) merges into.
@@ -103,6 +104,7 @@ impl Inputs {
 
 pub struct Mix {
     posepad: gst::Pad,
+    aimpad: gst::Pad,
     movepad: gst::Pad,
     srcpad: gst::Pad,
     inputs: Mutex<Inputs>,
@@ -127,6 +129,12 @@ impl Mix {
     fn pose_chain(&self, buffer: gst::Buffer) -> Result<gst::FlowSuccess, gst::FlowError> {
         let pose = parse_target(&buffer, "Pose")?;
         self.inputs.lock().unwrap().pose = Some(pose);
+        Ok(gst::FlowSuccess::Ok)
+    }
+
+    fn aim_chain(&self, buffer: gst::Buffer) -> Result<gst::FlowSuccess, gst::FlowError> {
+        let aim = parse_target(&buffer, "Aim")?;
+        self.inputs.lock().unwrap().aim = Some(aim[..16].try_into().unwrap());
         Ok(gst::FlowSuccess::Ok)
     }
 
@@ -222,6 +230,7 @@ impl ObjectSubclass for Mix {
                 })
         };
         let posepad = sink_pad("pose", Mix::pose_chain).build();
+        let aimpad = sink_pad("aim", Mix::aim_chain).build();
         let movepad = sink_pad("move", Mix::move_chain)
             .link_function(|_pad, parent, _peer| {
                 Mix::catch_panic_pad_function(
@@ -261,6 +270,7 @@ impl ObjectSubclass for Mix {
 
         Self {
             posepad,
+            aimpad,
             movepad,
             srcpad,
             inputs: Mutex::default(),
@@ -427,6 +437,7 @@ impl ObjectImpl for Mix {
         self.parent_constructed();
         let obj = self.obj();
         obj.add_pad(&self.posepad).unwrap();
+        obj.add_pad(&self.aimpad).unwrap();
         obj.add_pad(&self.movepad).unwrap();
         obj.add_pad(&self.srcpad).unwrap();
     }
@@ -457,6 +468,7 @@ impl ElementImpl for Mix {
             vec![
                 pad("src", gst::PadDirection::Src),
                 pad("pose", gst::PadDirection::Sink),
+                pad("aim", gst::PadDirection::Sink),
                 pad("move", gst::PadDirection::Sink),
             ]
         });
