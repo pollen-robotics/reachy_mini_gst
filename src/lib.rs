@@ -12,6 +12,7 @@ mod kinematics;
 pub mod mockbus;
 mod motorbus;
 pub mod pose;
+mod reachydoasrc;
 mod reachyfacetrack;
 mod reachyfk;
 mod reachygoto;
@@ -25,6 +26,7 @@ mod reachymix;
 mod reachymoveparse;
 mod reachywobble;
 mod ticker;
+mod xvf3800;
 mod yunettensordec;
 
 /// Head pose (4x4 row-major), body yaw, antennas [right, left]: 19 f64 LE.
@@ -39,6 +41,10 @@ pub const IMU_LEN: usize = 7;
 /// The IMU's 7 values, then the orientation quaternion (w, x, y, z): 11 f64 LE.
 pub const IMU_ORIENTATION_CAPS: &str = "application/x-reachy-imu-orientation";
 pub const IMU_ORIENTATION_LEN: usize = 11;
+/// Direction of arrival, radians in the head's frame (0 left, pi/2 front,
+/// pi right), then speech detected (1 or 0): 2 f64 LE.
+pub const DOA_CAPS: &str = "application/x-reachy-doa";
+pub const DOA_LEN: usize = 2;
 /// Head offsets added to the target, set_speech_offsets' order: x, y, z (m),
 /// roll, pitch, yaw (rad): 6 f64 LE.
 pub const SPEECH_OFFSETS_CAPS: &str = "application/x-reachy-speech-offsets";
@@ -63,6 +69,7 @@ fn plugin_init(plugin: &gst::Plugin) -> Result<(), glib::BoolError> {
     reachyfk::register(plugin)?;
     reachymix::register(plugin)?;
     reachyimusrc::register(plugin)?;
+    reachydoasrc::register(plugin)?;
     reachywobble::register(plugin)?;
     reachymadgwick::register(plugin)?;
     yunettensordec::register(plugin)?;
