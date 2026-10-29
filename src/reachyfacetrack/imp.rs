@@ -27,6 +27,16 @@
 //! the `pose` pad (`reachyminisrc ! reachyfk`), kept for a second and
 //! interpolated at capture time; buffer PTS and tick times share the running
 //! time. Without poses, faces aren't projected.
+//!
+//! A sound leads the head where no face does: the `sound` pad takes the mic
+//! array's direction of arrival (reachydoasrc), and speech from outside the
+//! camera's view (more than ~34 degrees aside: straight ahead is also where
+//! the robot hears its own speaker) becomes a level look toward it, in the
+//! world, from the head pose when it was heard, once it has lasted 400 ms
+//! from one direction (claps and taps, flagged as speech too, rarely do).
+//! It applies while no face has been seen for a second, so a voice turns
+//! the head toward a face the camera can't see yet; a face always wins.
+//! Like a lost face, it lets the head recenter 2 s after it was last heard.
 
 use std::collections::VecDeque;
 use std::sync::{LazyLock, Mutex};
@@ -45,7 +55,7 @@ use crate::pose::{
     linear_pose_interpolation, look_at_world_pose, rotation,
 };
 use crate::ticker::{self, Tick, Ticker};
-use crate::{TARGET_CAPS, TARGET_LEN, from_bytes};
+use crate::{DOA_CAPS, DOA_LEN, TARGET_CAPS, TARGET_LEN, from_bytes};
 
 static CAT: LazyLock<gst::DebugCategory> = LazyLock::new(|| {
     gst::DebugCategory::new(
@@ -60,6 +70,18 @@ const PITCH_TRIM_DEG: f64 = 15.0; // reachy_mini #1399
 const AIM_ALPHA: f64 = 0.15;
 const TICK: gst::ClockTime = gst::ClockTime::from_mseconds(20);
 const LOST_TIMEOUT: gst::ClockTime = gst::ClockTime::from_seconds(2);
+// A face seen this recently keeps the head: sounds are ignored.
+const FACE_FIRST: gst::ClockTime = gst::ClockTime::from_seconds(1);
+// Speech leads once it has lasted this long, every reading within AGREE_RAD
+// of the first: talking does (a word lasts 0.15 to 0.45 s, steady), a clap or a
+// tap, which the array also flags as speech, mostly doesn't (shorter, or its
+// direction jumps). Measured on a Wireless.
+const SUSTAIN: gst::ClockTime = gst::ClockTime::from_mseconds(400);
+const AGREE_RAD: f64 = 0.35;
+// Within this of straight ahead the camera sees, and it is where the robot
+// hears its own speaker, whichever way the head points: only speech from
+// further aside leads.
+const IN_VIEW_RAD: f64 = 0.6;
 // How far back head poses are kept to find the one at capture.
 const POSE_HISTORY: gst::ClockTime = gst::ClockTime::from_seconds(1);
 
@@ -245,6 +267,11 @@ struct Control {
     aim: Option<Pose>,
     target: Option<Pose>,
     last_seen: Option<gst::ClockTime>,
+    /// The last sound's direction, as a world yaw, and when it was heard.
+    sound: Option<(f64, gst::ClockTime)>,
+    /// The speech run under way: its first reading (angle in the head's
+    /// frame) and when it started.
+    speech: Option<(f64, gst::ClockTime)>,
 }
 
 /// The pose at time `t` in a (time, pose) history, interpolated between
@@ -275,6 +302,8 @@ fn remember(history: &mut VecDeque<(gst::ClockTime, Pose)>, t: gst::ClockTime, p
 struct Measured {
     segment: gst::FormattedSegment<gst::ClockTime>,
     history: VecDeque<(gst::ClockTime, Pose)>,
+    /// The `sound` pad's, to place each reading on the same timeline.
+    sound_segment: gst::FormattedSegment<gst::ClockTime>,
 }
 
 impl Control {
@@ -304,10 +333,18 @@ impl Control {
             self.target = Some(compose(&trimmed, [look[3], look[7], look[11]]));
             self.last_seen = Some(now);
         }
-        if self
+        let face_recent = self
             .last_seen
-            .is_some_and(|seen| now.saturating_sub(seen) >= LOST_TIMEOUT)
+            .is_some_and(|seen| now.saturating_sub(seen) < FACE_FIRST);
+        if !face_recent
+            && let Some((yaw, heard)) = self.sound
+            && now.saturating_sub(heard) < LOST_TIMEOUT
         {
+            self.target = Some(compose(&from_euler_xyz(0.0, 0.0, yaw), [0.0; 3]));
+        }
+        // Whichever led last, a face or a sound, the head recenters after it.
+        let led = self.last_seen.max(self.sound.map(|(_, heard)| heard));
+        if led.is_some_and(|t| now.saturating_sub(t) >= LOST_TIMEOUT) {
             self.target = Some(IDENTITY);
         }
         let Some(target) = self.target else {
@@ -323,6 +360,7 @@ impl Control {
 pub struct FaceTrack {
     sinkpad: gst::Pad,
     posepad: gst::Pad,
+    soundpad: gst::Pad,
     srcpad: gst::Pad,
     settings: Mutex<Settings>,
     detection: Mutex<Detection>,
@@ -521,6 +559,88 @@ impl FaceTrack {
         }
     }
 
+    /// The direction of arrival (reachydoasrc's `[angle, speech]`): speech
+    /// from `angle` in the head's frame (sound_doa.py's [sin, cos, 0]) is
+    /// kept as the world yaw it points to, from the head pose when heard.
+    fn sound_chain(&self, buffer: gst::Buffer) -> Result<gst::FlowSuccess, gst::FlowError> {
+        let map = buffer.map_readable().map_err(|_| gst::FlowError::Error)?;
+        let values = from_bytes(&map);
+        let &[angle, speech] = values.as_slice() else {
+            gst::element_imp_error!(
+                self,
+                gst::StreamError::Format,
+                [
+                    "DoA buffer holds {} values, expected {}",
+                    values.len(),
+                    DOA_LEN
+                ]
+            );
+            return Err(gst::FlowError::Error);
+        };
+        let heard = {
+            let m = self.measured.lock().unwrap();
+            m.sound_segment
+                .to_running_time(buffer.pts())
+                .and_then(|t| Some((t, pose_at(&m.history, t)?)))
+        };
+        let Some((t, head)) = heard else {
+            gst::debug!(
+                CAT,
+                imp = self,
+                "DoA without a time or a head pose, ignored"
+            );
+            return Ok(gst::FlowSuccess::Ok);
+        };
+        let mut control = self.control.lock().unwrap();
+        // Exactly 0 (or pi): the array has no estimate (it reads 0 through
+        // silences, now and then with speech flagged). Within IN_VIEW_RAD of
+        // straight ahead the camera sees, and it is where the robot hears
+        // its own speaker, whichever way the head points. Either ends a run.
+        let aside = angle > 0.0
+            && angle < std::f64::consts::PI
+            && (angle - std::f64::consts::FRAC_PI_2).abs() >= IN_VIEW_RAD;
+        if speech < 0.5 || !aside {
+            control.speech = None;
+            return Ok(gst::FlowSuccess::Ok);
+        }
+        let started = match control.speech {
+            Some((first, at)) if (angle - first).abs() < AGREE_RAD => at,
+            _ => {
+                control.speech = Some((angle, t));
+                return Ok(gst::FlowSuccess::Ok);
+            }
+        };
+        if t.saturating_sub(started) < SUSTAIN {
+            return Ok(gst::FlowSuccess::Ok);
+        }
+        let d = rotation(&head) * Vector3::new(angle.sin(), angle.cos(), 0.0);
+        // The array can't tell front from back: never a look behind.
+        let yaw =
+            d.y.atan2(d.x)
+                .clamp(-std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2);
+        gst::debug!(
+            CAT,
+            imp = self,
+            "Speech at {:.2} rad: yaw {:.2}",
+            angle,
+            yaw
+        );
+        control.sound = Some((yaw, t));
+        Ok(gst::FlowSuccess::Ok)
+    }
+
+    /// The DoA stream ends here: its segment is all that matters.
+    fn sound_event(&self, pad: &gst::Pad, event: gst::Event) -> bool {
+        gst::log!(CAT, obj = pad, "Handling event {:?}", event);
+        if let gst::EventView::Segment(e) = event.view() {
+            match e.segment().downcast_ref::<gst::ClockTime>() {
+                Some(segment) => self.measured.lock().unwrap().sound_segment = segment.clone(),
+                None => gst::warning!(CAT, imp = self, "DoA segment not in time"),
+            }
+        }
+        true
+    }
+
     /// The control tick, on the src pad's task.
     fn tick(&self) {
         self.ticker
@@ -601,6 +721,20 @@ impl ObjectSubclass for FaceTrack {
             })
             .build();
 
+        let templ = klass.pad_template("sound").unwrap();
+        let soundpad = gst::Pad::builder_from_template(&templ)
+            .chain_function(|_pad, parent, buffer| {
+                FaceTrack::catch_panic_pad_function(
+                    parent,
+                    || Err(gst::FlowError::Error),
+                    |t| t.sound_chain(buffer),
+                )
+            })
+            .event_function(|pad, parent, event| {
+                FaceTrack::catch_panic_pad_function(parent, || false, |t| t.sound_event(pad, event))
+            })
+            .build();
+
         let templ = klass.pad_template("src").unwrap();
         let srcpad = gst::Pad::builder_from_template(&templ)
             .activatemode_function(|pad, parent, mode, active| {
@@ -625,6 +759,7 @@ impl ObjectSubclass for FaceTrack {
         Self {
             sinkpad,
             posepad,
+            soundpad,
             srcpad,
             settings: Mutex::default(),
             detection: Mutex::default(),
@@ -761,6 +896,7 @@ impl ObjectImpl for FaceTrack {
         let obj = self.obj();
         obj.add_pad(&self.sinkpad).unwrap();
         obj.add_pad(&self.posepad).unwrap();
+        obj.add_pad(&self.soundpad).unwrap();
         obj.add_pad(&self.srcpad).unwrap();
     }
 }
@@ -809,7 +945,21 @@ impl ElementImpl for FaceTrack {
             )
             .unwrap();
 
-            vec![src_pad_template, sink_pad_template, pose_pad_template]
+            let caps = gst::Caps::new_empty_simple(DOA_CAPS);
+            let sound_pad_template = gst::PadTemplate::new(
+                "sound",
+                gst::PadDirection::Sink,
+                gst::PadPresence::Always,
+                &caps,
+            )
+            .unwrap();
+
+            vec![
+                src_pad_template,
+                sink_pad_template,
+                pose_pad_template,
+                sound_pad_template,
+            ]
         });
 
         PAD_TEMPLATES.as_ref()

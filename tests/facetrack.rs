@@ -354,3 +354,170 @@ fn a_flush_starts_tracking_over() {
         assert!(tick(&mut h).is_none(), "no aim after the flush");
     }
 }
+
+/// The measured pose `identity` (the head at rest) at running time `t`.
+fn rest_pose(t: u64) -> gst::Buffer {
+    let mut identity = [0.0f64; 19];
+    for i in [0, 5, 10, 15] {
+        identity[i] = 1.0;
+    }
+    let bytes: Vec<u8> = identity.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let mut pose = gst::Buffer::from_slice(bytes);
+    pose.get_mut()
+        .unwrap()
+        .set_pts(gst::ClockTime::from_nseconds(t));
+    pose
+}
+
+/// reachydoasrc's reading at running time `t`: speech from `angle`.
+fn speech(angle: f64, t: u64) -> gst::Buffer {
+    let bytes: Vec<u8> = [angle, 1.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let mut b = gst::Buffer::from_slice(bytes);
+    b.get_mut()
+        .unwrap()
+        .set_pts(gst::ClockTime::from_nseconds(t));
+    b
+}
+
+/// The yaw of a pushed target's head rotation.
+fn yaw(buf: &gst::Buffer) -> f64 {
+    let map = buf.map_readable().unwrap();
+    let v: Vec<f64> = map
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_le_bytes(*c))
+        .collect();
+    v[4].atan2(v[0])
+}
+
+/// Speech from the left with no face in view turns the head left, level;
+/// 2 s after the last sound, it recenters.
+#[test]
+fn a_sound_leads_where_no_face_is() {
+    init();
+    let (e, mut h) = harness();
+    let mut poses = gst_check::Harness::with_element(&e, Some("pose"), None);
+    poses.set_src_caps_str("application/x-reachy-target");
+    let mut sound = gst_check::Harness::with_element(&e, Some("sound"), None);
+    sound.set_src_caps_str("application/x-reachy-doa");
+    h.use_testclock();
+    h.set_src_caps_str("video/x-raw,format=GRAY8,width=320,height=180,framerate=30/1");
+    h.play();
+    let mut last = None;
+    for j in 1..=260u64 {
+        assert_eq!(
+            poses.push(rest_pose((j - 1) * TICK_NS)),
+            Ok(gst::FlowSuccess::Ok)
+        );
+        if (10..=35).contains(&j) {
+            // 0.5 s of speech from the head's left (exactly 0 means none).
+            assert_eq!(
+                sound.push(speech(0.01, (j - 1) * TICK_NS)),
+                Ok(gst::FlowSuccess::Ok)
+            );
+        }
+        let pushed = tick(&mut h);
+        if j < 30 {
+            assert!(
+                pushed.is_none(),
+                "nothing before 400 ms of speech, tick {j}"
+            );
+            continue;
+        }
+        let aim = yaw(&pushed.expect("the sound gives an aim"));
+        if j == 100 {
+            // 0.85^90 of the way: on the sound, a quarter turn left.
+            assert!(
+                (aim - (std::f64::consts::FRAC_PI_2 - 0.01)).abs() < 1e-3,
+                "{aim}"
+            );
+        }
+        last = Some(aim);
+    }
+    // Heard last at tick 35 (0.68 s), recentered from 2.68 s on: back at rest.
+    assert!(last.unwrap().abs() < 1e-3, "{last:?}");
+}
+
+/// A sound while a face is tracked changes nothing: the face keeps the head.
+#[test]
+fn a_face_wins_over_a_sound() {
+    init();
+    let (e, mut h) = harness();
+    let mut poses = gst_check::Harness::with_element(&e, Some("pose"), None);
+    poses.set_src_caps_str("application/x-reachy-target");
+    let mut sound = gst_check::Harness::with_element(&e, Some("sound"), None);
+    sound.set_src_caps_str("application/x-reachy-doa");
+    h.use_testclock();
+    h.set_src_caps_str("video/x-raw,format=GRAY8,width=320,height=180,framerate=30/1");
+    h.play();
+    let mut last = Vec::new();
+    let mut next_frame = 0;
+    for j in 1..=150u64 {
+        assert_eq!(
+            poses.push(rest_pose((j - 1) * TICK_NS)),
+            Ok(gst::FlowSuccess::Ok)
+        );
+        while next_frame * FRAME_NS + LATENCY_NS <= j * TICK_NS {
+            assert_eq!(
+                h.push(frame(next_frame, &[(166, 52, 40)])),
+                Ok(gst::FlowSuccess::Ok)
+            );
+            next_frame += 1;
+        }
+        if j % 10 == 0 {
+            assert_eq!(
+                sound.push(speech(0.01, (j - 1) * TICK_NS)),
+                Ok(gst::FlowSuccess::Ok)
+            );
+        }
+        let Some(buf) = tick(&mut h) else { continue };
+        let map = buf.map_readable().unwrap();
+        last = map
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| f64::from_le_bytes(*c))
+            .collect();
+    }
+    // As follows_measured_pose, with no sound.
+    for (i, (a, b)) in last.iter().zip(PYTHON_STILL).enumerate() {
+        assert!((a - b).abs() < 1e-6, "value {i}: {a} != {b}");
+    }
+}
+
+/// No estimate (exactly 0, as the array reads through silences), lone
+/// readings, speech in view and a short burst (a tap) lead nothing.
+#[test]
+fn stray_readings_lead_nothing() {
+    init();
+    let (e, mut h) = harness();
+    let mut poses = gst_check::Harness::with_element(&e, Some("pose"), None);
+    poses.set_src_caps_str("application/x-reachy-target");
+    let mut sound = gst_check::Harness::with_element(&e, Some("sound"), None);
+    sound.set_src_caps_str("application/x-reachy-doa");
+    h.use_testclock();
+    h.set_src_caps_str("video/x-raw,format=GRAY8,width=320,height=180,framerate=30/1");
+    h.play();
+    for j in 1..=60u64 {
+        assert_eq!(
+            poses.push(rest_pose((j - 1) * TICK_NS)),
+            Ok(gst::FlowSuccess::Ok)
+        );
+        // No estimate, lone readings far apart, and speech in view (the
+        // robot hearing its own speaker reads there too).
+        let angle = match j {
+            20 => 0.6,
+            25 => 2.7,
+            30..=40 => 1.6,
+            // A tap: 80 ms of "speech".
+            45..=49 => 0.3,
+            _ => 0.0,
+        };
+        assert_eq!(
+            sound.push(speech(angle, (j - 1) * TICK_NS)),
+            Ok(gst::FlowSuccess::Ok)
+        );
+        assert!(tick(&mut h).is_none(), "tick {j} aimed");
+    }
+}
