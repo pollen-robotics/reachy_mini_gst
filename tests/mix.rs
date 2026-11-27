@@ -322,6 +322,13 @@ fn moves_take_precedence_and_hold() {
         Ok(gst::FlowSuccess::Ok)
     );
     assert_eq!(tick(&mut h), step1);
+    // Read back, the target is the move's (Python's target_head_pose).
+    let head: Vec<f64> = e
+        .property::<gst::Array>("head")
+        .iter()
+        .map(|v| v.get().unwrap())
+        .collect();
+    assert_eq!(head, step1[..16]);
 
     // The SDK target is dropped while the move runs, with one warning per move.
     let elsewhere = target(head_pose(0.0, 0.0, 0.0, 0.0, 0.0, -20.0), 0.0, ANTENNAS);

@@ -84,13 +84,19 @@ impl Inputs {
         movepad.is_linked() && !self.move_eos
     }
 
-    /// The pose handed to IK this tick, or None while there is no target.
-    fn compose_target(&self, movepad: &gst::Pad) -> Option<Target> {
-        let base = if self.move_running(movepad) {
+    /// The target before tracking and offsets: the running move's, else the
+    /// held one (Python's target_head_pose, target_body_yaw, ...).
+    fn base(&self, movepad: &gst::Pad) -> Option<Target> {
+        if self.move_running(movepad) {
             self.move_latest.or(self.target)
         } else {
             self.target
-        }?;
+        }
+    }
+
+    /// The pose handed to IK this tick, or None while there is no target.
+    fn compose_target(&self, movepad: &gst::Pad) -> Option<Target> {
+        let base = self.base(movepad)?;
         let mut head: Pose = base[..16].try_into().unwrap();
         // update_target_head_joints_from_ik: blend the tracking aim by weight,
         // then compose the speech offsets in world frame, then IK.
@@ -326,14 +332,14 @@ impl ObjectImpl for Mix {
             vec![
                 doubles(
                     "head",
-                    "The SDK's target head pose, 4x4 row-major (16 values). Ignored while a move runs",
+                    "The SDK's target head pose, 4x4 row-major (16 values). Ignored while a move runs. Read: the move's current one then, empty before any target",
                 ),
                 glib::ParamSpecDouble::builder("body-yaw")
-                    .blurb("The SDK's target body yaw in rad. Ignored while a move runs")
+                    .blurb("The SDK's target body yaw in rad. Ignored while a move runs. Read: the move's current one then")
                     .build(),
                 doubles(
                     "antennas",
-                    "The SDK's target antennas <right, left> in rad. Ignored while a move runs",
+                    "The SDK's target antennas <right, left> in rad. Ignored while a move runs. Read: the move's current ones then",
                 ),
                 glib::ParamSpecBoolean::builder("pin")
                     .blurb("Write true when torque comes on: forgets the target, so the goals the sink pinned to the present joints hold until a new one")
@@ -462,10 +468,11 @@ impl ObjectImpl for Mix {
 
     fn property(&self, _id: usize, pspec: &glib::ParamSpec) -> glib::Value {
         let inputs = self.inputs.lock().unwrap();
+        let base = inputs.base(&self.movepad);
         match pspec.name() {
-            "head" => array(inputs.target.as_ref().map_or(&[][..], |t| &t[..16])),
-            "body-yaw" => inputs.target.map_or(0.0, |t| t[16]).to_value(),
-            "antennas" => array(inputs.target.as_ref().map_or(&[][..], |t| &t[17..])),
+            "head" => array(base.as_ref().map_or(&[][..], |t| &t[..16])),
+            "body-yaw" => base.map_or(0.0, |t| t[16]).to_value(),
+            "antennas" => array(base.as_ref().map_or(&[][..], |t| &t[17..])),
             "tracking-aim" => array(inputs.aim.as_ref().map_or(&[][..], |a| &a[..])),
             "tracking-weight" => inputs.weight.to_value(),
             "speech-offsets" => array(&inputs.offsets),
