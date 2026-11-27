@@ -65,10 +65,17 @@ pub fn acquire(
         return Ok(bus);
     }
 
-    let controller = Controller::new(port).map_err(|e| {
+    let mut controller = Controller::new(port).map_err(|e| {
         gst::error_msg!(
             gst::ResourceError::OpenReadWrite,
             ["Can't open {}: {}", port, e]
+        )
+    })?;
+    // XL330s are rated 6 V and fed ~7.5 V: cap them before any goal.
+    controller.cap_motor_voltage().map_err(|e| {
+        gst::error_msg!(
+            gst::ResourceError::OpenReadWrite,
+            ["Can't cap the motor voltage on {}: {}", port, e]
         )
     })?;
     let bus = Arc::new(Bus {

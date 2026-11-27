@@ -11,7 +11,9 @@
 //! read is a fatal error, a `reachyminisrc-stats` message every second
 //! carries the loop stats, and the hardware error register of one motor is
 //! read every fifth tick (bits 0/2/4/5, the input voltage one dropped when
-//! the voltage is fine), posting a warning per faulty motor. Shares the serial connection with a
+//! the voltage is fine), posting a warning per faulty motor. The 6 V cap
+//! (Goal PWM, set when the bus opens) is written again every second: a servo
+//! that reboots is back at full voltage. Shares the serial connection with a
 //! reachyminisink on the same port through the pipeline's context; alone, it
 //! opens the port itself and only reads, torque is left as it is.
 
@@ -45,6 +47,7 @@ const READ_LATENCY: gst::ClockTime = gst::ClockTime::from_mseconds(2);
 // RobotBackend: more than a second without a read is fatal; stats every second.
 const DEAD_TIMEOUT: Duration = Duration::from_secs(1);
 const STATS_PERIOD: Duration = Duration::from_secs(1);
+const CAP_PERIOD: Duration = Duration::from_secs(1);
 // One motor's error register per this many ticks: all nine in about a second.
 const HW_CHECK_EVERY: u64 = 5;
 const HW_ERROR_STATUS: u8 = 70;
@@ -117,6 +120,7 @@ struct State {
     /// (name, id) of every motor, and which one the next check reads.
     motors: Vec<(String, u8)>,
     hw_next: usize,
+    capped_at: Instant,
 }
 
 #[derive(Default)]
@@ -185,6 +189,21 @@ impl Src {
         let result = hardware_errors(c, id);
         gst::log!(CAT, imp = self, "Hardware check of {}: {:?}", name, result);
         result.ok().filter(|e| !e.is_empty()).map(|e| (name, e))
+    }
+
+    /// Every CAP_PERIOD, the 6 V cap again (control_loop's voltage_cap_interval).
+    fn recap(&self, c: &mut Controller) {
+        {
+            let mut state = self.state.lock().unwrap();
+            let Some(state) = state.as_mut() else { return };
+            if state.capped_at.elapsed() < CAP_PERIOD {
+                return;
+            }
+            state.capped_at = Instant::now();
+        }
+        if let Err(e) = c.cap_motor_voltage() {
+            gst::warning!(CAT, imp = self, "Failed to cap the motor voltage: {}", e);
+        }
     }
 
     /// RobotBackend's control_loop_stats, as a reachyminisrc-stats message.
@@ -335,6 +354,7 @@ impl BaseSrcImpl for Src {
             stats_at: now,
             motors,
             hw_next: 0,
+            capped_at: now,
         });
         *self.latency.lock().unwrap() = gst::ClockTime::ZERO;
         gst::info!(CAT, imp = self, "Started at {} Hz", settings.rate);
@@ -394,6 +414,7 @@ impl PushSrcImpl for Src {
                 let after = self.running_time().ok_or(gst::FlowError::Flushing)?;
                 // One motor's error register, while the bus is ours.
                 let hw_check = self.hardware_check(&mut controller);
+                self.recap(&mut controller);
                 (before, read, after, hw_check)
             };
             if let Some((name, errors)) = hw_check {

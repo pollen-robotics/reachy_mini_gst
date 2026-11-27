@@ -24,6 +24,7 @@ unsafe extern "C" {
 pub const IDS: [u8; 9] = [10, 11, 12, 13, 14, 15, 16, 17, 18];
 pub const TORQUE_ENABLE: u16 = 64;
 pub const HARDWARE_ERROR_STATUS: u16 = 70;
+pub const GOAL_PWM: u16 = 100;
 pub const GOAL_POSITION: u16 = 116;
 pub const PRESENT_POSITION: u16 = 132;
 pub const PRESENT_INPUT_VOLTAGE: u16 = 144;
@@ -77,6 +78,20 @@ impl Motors {
 
     pub fn set_reg_u8(&mut self, id: u8, addr: u16, v: u8) {
         self.regs[Self::index(id).unwrap()][addr as usize] = v;
+    }
+
+    pub fn reg_u16(&self, id: u8, addr: u16) -> u16 {
+        let a = addr as usize;
+        u16::from_le_bytes(
+            self.regs[Self::index(id).unwrap()][a..a + 2]
+                .try_into()
+                .unwrap(),
+        )
+    }
+
+    pub fn set_reg_u16(&mut self, id: u8, addr: u16, v: u16) {
+        let a = addr as usize;
+        self.regs[Self::index(id).unwrap()][a..a + 2].copy_from_slice(&v.to_le_bytes());
     }
 
     /// Goal positions as the 9 joint angles in rad, bus order.

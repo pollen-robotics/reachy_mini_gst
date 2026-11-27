@@ -7,7 +7,9 @@
 use std::time::{Duration, Instant};
 
 use gst::prelude::*;
-use gstreachymini::mockbus::{self, Bus, HARDWARE_ERROR_STATUS, IDS, TORQUE_ENABLE};
+use gstreachymini::mockbus::{
+    self, Bus, GOAL_PWM, HARDWARE_ERROR_STATUS, IDS, PRESENT_INPUT_VOLTAGE, TORQUE_ENABLE,
+};
 
 fn init() {
     use std::sync::Once;
@@ -249,6 +251,29 @@ fn mode_drives_torque() {
     for id in IDS {
         eventually("torque back on", || torque(&bus, id) == 1);
     }
+}
+
+/// On a 7.6 V supply every motor's Goal PWM caps it at 6 V (699/885) before
+/// it moves; a servo that reboots (Goal PWM back to 100 %) is capped again.
+#[test]
+fn motor_voltage_is_capped() {
+    init();
+    let bus = Bus::start();
+    let pwm = |id| bus.motors.lock().unwrap().reg_u16(id, GOAL_PWM);
+    for id in IDS {
+        bus.motors
+            .lock()
+            .unwrap()
+            .set_reg_u16(id, PRESENT_INPUT_VOLTAGE, 76);
+    }
+    let pipeline = motor_pipeline(&bus.port);
+    pipeline.set_state(gst::State::Playing).unwrap();
+    for id in IDS {
+        eventually("voltage capped", || pwm(id) == 699);
+    }
+
+    bus.motors.lock().unwrap().set_reg_u16(12, GOAL_PWM, 885);
+    eventually("rebooted servo capped again", || pwm(12) == 699);
 }
 
 /// A motor flagging an overload gets a warning naming it; a dead bus is an
