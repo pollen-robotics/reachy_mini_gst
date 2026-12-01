@@ -12,6 +12,7 @@ mod kinematics;
 pub mod mockbus;
 mod motorbus;
 pub mod navette;
+mod navigator;
 mod navscan;
 pub mod pose;
 mod reachydoasrc;
@@ -98,6 +99,7 @@ fn plugin_init(plugin: &gst::Plugin) -> Result<(), glib::BoolError> {
     reachymadgwick::register(plugin)?;
     yunettensordec::register(plugin)?;
     navscan::register(plugin)?;
+    navigator::register(plugin)?;
     reachyfacetrack::register(plugin)
 }
 
