@@ -7,11 +7,11 @@ trixie's glibc, with the XNNPACK execution provider compiled in. Use it as
 providers. Temporary: the lasting fix is this build in reachy_mini_os.
 
 Built as a Hugging Face job (about 25 min on cpu-performance), uploaded to the
-private `FabienDanieau/onnxruntime-cm4-xnnpack` model repo:
+private `pollen-robotics/onnxruntime-cm4-xnnpack` model repo:
 
 ```sh
 hf jobs run --detach --namespace pollen-robotics --flavor cpu-performance --timeout 2h \
-  --secrets HF_TOKEN -e HF_REPO=FabienDanieau/onnxruntime-cm4-xnnpack \
+  --secrets HF_TOKEN -e HF_REPO=pollen-robotics/onnxruntime-cm4-xnnpack \
   debian:trixie bash -c "$(cat robot/ort-xnnpack/build.sh)"
 ```
 
