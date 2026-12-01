@@ -13,6 +13,7 @@ pub mod mockbus;
 mod motorbus;
 mod navcontrol;
 pub mod navette;
+mod navfloormask;
 mod navigator;
 mod navscan;
 pub mod pose;
@@ -99,6 +100,7 @@ fn plugin_init(plugin: &gst::Plugin) -> Result<(), glib::BoolError> {
     reachywobble::register(plugin)?;
     reachymadgwick::register(plugin)?;
     yunettensordec::register(plugin)?;
+    navfloormask::register(plugin)?;
     navscan::register(plugin)?;
     navigator::register(plugin)?;
     navcontrol::register(plugin)?;

@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Navette's floor mask -> per-bearing scan (a virtual laser scan), on the
-//! floor model's logits that `onnxinference` attaches (id
-//! `floor-seg-out-logits`, see scripts/floor_gst_model.py).
-//!
-//! navette-core does the work, as Navette's runtime calls it: `seg_probs` and
-//! `drive_mask` turn the logits into the drivable mask, `FreeSpace::scan`
-//! projects it with the camera's viewing rays (`rays-file`, from
-//! scripts/navette_rays.py) at the camera's 'up' and height. Each frame gives
-//! one NAVETTE_SCAN_CAPS buffer, stamped like the frame.
+//! Navette's floor mask -> per-bearing scan (a virtual laser scan): the
+//! drivable mask (GRAY8, non-zero = drivable, from navfloormask) projected
+//! with navette-core's `FreeSpace::scan`, the camera's viewing rays
+//! (`rays-file`, from scripts/navette_rays.py, for the mask's size) at the
+//! camera's 'up' and height. Each frame gives one NAVETTE_SCAN_CAPS buffer,
+//! stamped like the frame. Geometry only: what counts as floor is
+//! navfloormask's.
 //!
 //! Shortcut: 'up' and the camera height are properties (Navette's navigation
 //! pose: 15 deg down, 0.27 m); an IMU pad replaces them when the navigator
@@ -20,7 +18,7 @@ use gst::glib;
 use gst::prelude::*;
 use gst::subclass::prelude::*;
 use navette_core::geometry::{Vec3, up_from_pitch};
-use navette_core::scan::{FreeSpace, ScanParams, drive_mask, seg_probs};
+use navette_core::scan::{FreeSpace, ScanParams};
 
 use crate::NAVETTE_SCAN_CAPS;
 use crate::navette::scan_to_bytes;
@@ -33,14 +31,9 @@ static CAT: LazyLock<gst::DebugCategory> = LazyLock::new(|| {
     )
 });
 
-const TENSOR_ID: &str = "floor-seg-out-logits";
-
 #[derive(Clone)]
 struct Settings {
     rays_file: Option<String>,
-    floor_threshold: f32,
-    /// Below 0: the 'under' channel is ignored.
-    under_threshold: f32,
     params: ScanParams,
     pitch_down: f64,
     camera_height: f64,
@@ -50,9 +43,6 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             rays_file: None,
-            // robots/reachy_poussah.toml: floor_thr, under_thr
-            floor_threshold: 0.7,
-            under_threshold: 0.5,
             params: ScanParams::default(),
             pitch_down: 15.0,
             camera_height: 0.27,
@@ -60,7 +50,7 @@ impl Default for Settings {
     }
 }
 
-/// Built at the first frame: the mask shape comes from the tensor.
+/// Built at the first frame of a mask size (the rays are per pixel).
 struct State {
     free_space: FreeSpace,
     shape: (usize, usize),
@@ -70,6 +60,8 @@ pub struct NavScan {
     sinkpad: gst::Pad,
     srcpad: gst::Pad,
     settings: Mutex<Settings>,
+    /// The mask's layout, from its caps.
+    info: Mutex<Option<gst_video::VideoInfo>>,
     state: Mutex<Option<State>>,
 }
 
@@ -95,24 +87,21 @@ impl NavScan {
         _pad: &gst::Pad,
         buffer: gst::Buffer,
     ) -> Result<gst::FlowSuccess, gst::FlowError> {
-        let Some(meta) = buffer.meta::<gst_analytics::TensorMeta>() else {
-            gst::warning!(
-                CAT,
-                imp = self,
-                "No tensor meta, is onnxinference upstream?"
-            );
-            return Ok(gst::FlowSuccess::Ok);
-        };
-        let id = glib::Quark::from_str(TENSOR_ID);
-        let Some(tensor) = meta.as_slice().iter().find(|t| t.id() == id) else {
-            gst::element_imp_error!(self, gst::StreamError::Decode, ["No tensor {}", TENSOR_ID]);
-            return Err(gst::FlowError::Error);
-        };
-        // [1, C, H, W]: C = 2 (floor) or 3 (floor, under)
-        let dims = tensor.dims().to_vec();
-        let [_, _, h, w] = dims[..] else {
-            gst::element_imp_error!(self, gst::StreamError::Decode, ["Logits dims {:?}", dims]);
-            return Err(gst::FlowError::Error);
+        let info = self
+            .info
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or(gst::FlowError::NotNegotiated)?;
+        let (w, h) = (info.width() as usize, info.height() as usize);
+        let mask: Vec<bool> = {
+            let frame = gst_video::VideoFrameRef::from_buffer_ref_readable(&buffer, &info)
+                .map_err(|_| gst::FlowError::Error)?;
+            let stride = info.stride()[0] as usize;
+            let data = frame.plane_data(0).map_err(|_| gst::FlowError::Error)?;
+            (0..h)
+                .flat_map(|row| data[row * stride..row * stride + w].iter().map(|&p| p != 0))
+                .collect()
         };
         let settings = self.settings.lock().unwrap().clone();
         let mut state = self.state.lock().unwrap();
@@ -135,28 +124,6 @@ impl NavScan {
             });
         }
         let state = state.as_mut().unwrap();
-
-        let map = tensor
-            .data()
-            .map_readable()
-            .map_err(|_| gst::FlowError::Error)?;
-        let (prefix, logits, suffix) = unsafe { map.as_slice().align_to::<f32>() };
-        if !prefix.is_empty() || !suffix.is_empty() || logits.len() < 2 * h * w {
-            gst::element_imp_error!(
-                self,
-                gst::StreamError::Decode,
-                ["Logits are not f32 C x {}x{}", h, w]
-            );
-            return Err(gst::FlowError::Error);
-        }
-        let (p_floor, p_under) = seg_probs(logits, h * w);
-        let under_threshold = (settings.under_threshold >= 0.0).then_some(settings.under_threshold);
-        let mask = drive_mask(
-            &p_floor,
-            p_under.as_deref(),
-            settings.floor_threshold,
-            under_threshold,
-        );
         let up = up_from_pitch(settings.pitch_down);
         let scan = state
             .free_space
@@ -165,7 +132,6 @@ impl NavScan {
                 gst::element_imp_error!(self, gst::StreamError::Decode, ["{}", e.0]);
                 gst::FlowError::Error
             })?;
-        drop(map);
 
         let mut out = gst::Buffer::from_mut_slice(scan_to_bytes(settings.camera_height, &scan));
         {
@@ -189,7 +155,11 @@ impl NavScan {
     fn sink_event(&self, pad: &gst::Pad, event: gst::Event) -> bool {
         match event.view() {
             // Ours: the sector count, FreeSpace's round(360 / sector_deg).
-            gst::EventView::Caps(_) => {
+            gst::EventView::Caps(c) => {
+                let Ok(info) = gst_video::VideoInfo::from_caps(c.caps()) else {
+                    return false;
+                };
+                *self.info.lock().unwrap() = Some(info);
                 let sector_deg = self.settings.lock().unwrap().params.sector_deg;
                 let caps = gst::Caps::builder(NAVETTE_SCAN_CAPS)
                     .field("sectors", (360.0 / sector_deg).round_ties_even() as i32)
@@ -225,6 +195,7 @@ impl ObjectSubclass for NavScan {
             sinkpad,
             srcpad,
             settings: Mutex::default(),
+            info: Mutex::default(),
             state: Mutex::default(),
         }
     }
@@ -238,20 +209,6 @@ impl ObjectImpl for NavScan {
                 glib::ParamSpecString::builder("rays-file")
                     .blurb("Viewing rays of every mask pixel, then through its lower edge (scripts/navette_rays.py)")
                     .mutable_ready()
-                    .build(),
-                glib::ParamSpecFloat::builder("floor-threshold")
-                    .blurb("Floor probability cutoff")
-                    .minimum(0.0)
-                    .maximum(1.0)
-                    .default_value(0.7)
-                    .mutable_playing()
-                    .build(),
-                glib::ParamSpecFloat::builder("under-threshold")
-                    .blurb("'Under' cutoff (3-channel model): floor with something low above it is not drivable; < 0: ignored")
-                    .minimum(-1.0)
-                    .maximum(1.0)
-                    .default_value(0.5)
-                    .mutable_playing()
                     .build(),
                 glib::ParamSpecDouble::builder("sector-deg")
                     .blurb("Scan sector width (deg)")
@@ -293,8 +250,6 @@ impl ObjectImpl for NavScan {
         let mut s = self.settings.lock().unwrap();
         match pspec.name() {
             "rays-file" => s.rays_file = value.get().expect("type checked upstream"),
-            "floor-threshold" => s.floor_threshold = value.get().expect("type checked upstream"),
-            "under-threshold" => s.under_threshold = value.get().expect("type checked upstream"),
             "sector-deg" => s.params.sector_deg = value.get().expect("type checked upstream"),
             "max-range" => s.params.max_range = value.get().expect("type checked upstream"),
             "min-blob-px" => {
@@ -310,8 +265,6 @@ impl ObjectImpl for NavScan {
         let s = self.settings.lock().unwrap();
         match pspec.name() {
             "rays-file" => s.rays_file.to_value(),
-            "floor-threshold" => s.floor_threshold.to_value(),
-            "under-threshold" => s.under_threshold.to_value(),
             "sector-deg" => s.params.sector_deg.to_value(),
             "max-range" => s.params.max_range.to_value(),
             "min-blob-px" => (s.params.min_blob_px as u32).to_value(),
@@ -337,7 +290,7 @@ impl ElementImpl for NavScan {
             gst::subclass::ElementMetadata::new(
                 "Navette scan",
                 "Filter/Analyzer/Video",
-                "Floor model logits to a per-bearing scan (Navette's FreeSpace)",
+                "Drivable mask (GRAY8) to a per-bearing scan (Navette's FreeSpace)",
                 "Pollen Robotics",
             )
         });
@@ -351,7 +304,9 @@ impl ElementImpl for NavScan {
                     "sink",
                     gst::PadDirection::Sink,
                     gst::PadPresence::Always,
-                    &gst::Caps::new_empty_simple("video/x-raw"),
+                    &gst_video::VideoCapsBuilder::new()
+                        .format(gst_video::VideoFormat::Gray8)
+                        .build(),
                 )
                 .unwrap(),
                 gst::PadTemplate::new(

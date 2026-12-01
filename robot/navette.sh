@@ -1,8 +1,9 @@
 #!/bin/sh
 # Navette's perception and navigation on the robot camera, with gst-launch:
-# one 320x192 ISP stream feeding YuNet (10 fps) and the floor model + navscan +
-# navigator + navcontrol (7.5 fps), no motors and no base (fakesink). The
-# Python daemon must be stopped (it holds the camera). docs/NAVETTE.md.
+# one 320x192 ISP stream feeding YuNet (10 fps) and the floor model +
+# navfloormask + navscan + navigator + navcontrol (7.5 fps), no motors and no
+# base (fakesink). The Python daemon must be stopped (it holds the camera).
+# docs/NAVETTE.md.
 #   navette.sh            the default (explore) behaviour, never STARTed: no command leaves navcontrol
 #   navette.sh forward    the forward behaviour
 # Needs in $D: libgstreachymini.so, yunet_gst_320x192.onnx, floor_gst_320x192.onnx,
@@ -22,7 +23,7 @@ fi
 export ORT_SHIM_THREADS=1
 # A blacklist sticks until the plugin file changes: start from a fresh registry.
 rm -f "$GST_REGISTRY"
-export GST_DEBUG="${GST_DEBUG:-navscan:5,navigator:6,navcontrol:5}" GST_DEBUG_FILE=$D/navette.log
+export GST_DEBUG="${GST_DEBUG:-navfloormask:4,navscan:5,navigator:6,navcontrol:5}" GST_DEBUG_FILE=$D/navette.log
 LEAKY="queue leaky=downstream max-size-buffers=1"
 exec gst-launch-1.0 -e libcamerasrc name=cam \
   cam.src ! video/x-raw,width=1280,height=720,format=YUY2 ! queue ! fakesink \
@@ -31,5 +32,5 @@ exec gst-launch-1.0 -e libcamerasrc name=cam \
      ! $LEAKY ! onnxinference model-file=$D/yunet_gst_320x192.onnx input-image-format=chw ! yunettensordec ! fakesink \
   t. ! $LEAKY ! videorate drop-only=true ! video/x-raw,framerate=15/2 ! v4l2convert ! video/x-raw,format=RGB \
      ! $LEAKY ! onnxinference model-file=$D/floor_gst_320x192.onnx input-image-format=chw \
-     ! navscan rays-file=$D/rays_320x192.bin ! navigator behaviour="${1:-explore}" \
+     ! navfloormask ! navscan rays-file=$D/rays_320x192.bin ! navigator behaviour="${1:-explore}" \
      ! navcontrol ! fakesink

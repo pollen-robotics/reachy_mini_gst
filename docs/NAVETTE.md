@@ -18,15 +18,16 @@ Status: perception to controller done and tested, robot-checked with nothing dri
 ```text
 libcamerasrc src_0 (ISP, 320x192) ! tee
   ├─ 10 fps  ! onnxinference (YuNet 320x192) ! yunettensordec ! reachyfacetrack ...   (face tracking, as today)
-  └─ 7.5 fps ! onnxinference (floor model)   ! navscan ! navigator ! navcontrol ! <base sink>
-                                                           ↑ odometry
-                                                    <base source>
+  └─ 7.5 fps ! onnxinference (floor model) ! navfloormask ! navscan ! navigator ! navcontrol ! <base sink>
+                                                  (GRAY8 mask: a tee                ↑ odometry
+                                                   can show or record it)    <base source>
 ```
 
 | Element | Job | In | Out | Rate | Pattern it shows |
 |---|---|---|---|---|---|
 | `onnxinference` | the floor model (stock, gst-plugins-bad) | RGB 320x192 | the frame + tensor meta `floor-seg-out-logits` | 7.5 fps | a stock element, with a model prepared for it |
-| `navscan` | logits -> drivable mask -> scan (`seg_probs`, `drive_mask`, `FreeSpace::scan`) | video + tensor meta | `application/x-navette-scan` | per frame | one in, one out, stateless; a decoder of tensor meta |
+| `navfloormask` | logits -> drivable mask (`seg_probs`, `drive_mask`), the thresholds | video + tensor meta | GRAY8 video, the frame's size | per frame | a decoder of tensor meta into a plain video stream |
+| `navscan` | mask -> scan (`FreeSpace::scan`): geometry only | GRAY8 video | `application/x-navette-scan` | per frame | one in, one out, stateless |
 | `navigator` | one `Navigator::step` per scan: map, behaviour, collision monitor, resume gate | scan + odometry | `application/x-navette-command` | per frame | several inputs, one owner of shared state (the map) |
 | `navcontrol` | START / STOP, stale-perception watchdog, speed cap | command | `application/x-navette-base` | 20 Hz, clock | an output on its own clock, independent of perception |
 
@@ -35,6 +36,10 @@ Why these cuts:
 - **One job per element, cut where the data is small and a stream.** A mask, a scan and a command are
   streams; the occupancy grid is not (every step reads and writes it), so the grid, the behaviour and the
   collision monitor stay in one element, as in navette-core's `Navigator::step`.
+- **The mask is a video stream of its own.** What counts as floor (the model and its thresholds,
+  `navfloormask`) is apart from the geometry (`navscan`): a new floor model needs a new decoder only, and
+  the mask can be teed to the phone or a file, the first thing to look at when a doorstep or a rug reads
+  as an obstacle.
 - **The logic stays in navette-core.** Elements are thin adapters: buffers in, a core call, buffers out.
   Navette keeps its golden tests; the tests here check that each element gives exactly the core's output.
 - **Safety runs on its own clock.** `navcontrol` ticks at the base's rate whatever perception does: a
@@ -71,8 +76,9 @@ Why these cuts:
 
 ## Formats
 
-| Caps | Layout (f64 LE) |
+| Caps | Layout (f64 LE, but the mask) |
 |---|---|
+| `video/x-raw, format=GRAY8` (navfloormask out) | the drivable mask at the frame's size: 255 drivable, 0 not (navscan takes any non-zero) |
 | `application/x-navette-scan, sectors=N` | camera height (m), then per sector: bearing (deg, 0 ahead, + left), seen, obstacle (m, inf none), near, floor (m), closest (m) |
 | `application/x-navette-odometry` | x, y (m), theta (rad) in the odometry's fixed frame; v (m/s), w (rad/s), a (m/s²) measured |
 | `application/x-navette-command` | v, w to send (after the collision monitor), v_req, w_req, state (`navette::STATES` index), finished, blind_stop |
@@ -107,11 +113,11 @@ frame don't change). One process, camera included, ORT shim with XNNPACK on 1 th
 | YuNet | 37.8% | 10 fps |
 | floor model | 51.6% | 7.5 fps |
 | both | 88.3% | both full rate |
-| both + navscan | 99.4% | 7.5 scans/s |
+| both + mask and scan (then one element) | 99.4% | 7.5 scans/s |
 
 `robot/navette.sh` runs the whole chain with gst-launch (Python daemon stopped, it holds the camera; no
 motors, no base, `navcontrol` never STARTed): 7.5 steps/s, a clean EOS on Ctrl-C. Logs:
-`GST_DEBUG=navscan:5,navigator:6,navcontrol:5`. Its distances mean nothing yet: 'up' and the camera height
+`GST_DEBUG=navfloormask:4,navscan:5,navigator:6,navcontrol:5`. Its distances mean nothing yet: 'up' and the camera height
 are fixed properties (15 deg down, 0.27 m), not the head's real pose.
 
 ## Next, in order
@@ -134,5 +140,7 @@ are fixed properties (15 deg down, 0.27 m), not the head's real pose.
 6. **Later:** head glances (`Navigator::observe`), SLAM and relocalisation (XFeat 640x352, asynchronous: a
    side branch to a worker, not the per-frame path).
 
-Safety, from Navette: nothing moves the robot (base or head) without an explicit go from a human; never
-weaken the collision monitor, the resume gate or a watchdog to make something drive.
+## Safety
+
+From Navette: nothing moves the robot (base or head) without an explicit go from a human; never weaken the
+collision monitor, the resume gate or a watchdog to make something drive.
