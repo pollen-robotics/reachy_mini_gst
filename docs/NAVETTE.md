@@ -140,6 +140,39 @@ are fixed properties (15 deg down, 0.27 m), not the head's real pose.
 6. **Later:** head glances (`Navigator::observe`), SLAM and relocalisation (XFeat 640x352, asynchronous: a
    side branch to a worker, not the per-frame path).
 
+## Finer elements: what Navette could split upstream
+
+Navette's per-frame sentence (floor mask -> scan -> occupancy grid -> behaviour -> collision monitor ->
+velocity smoother -> (v, w)) reads like a pipeline, but past the scan it is one function,
+`Navigator::step`, and the parts share state within a frame. With the reference robot's config:
+
+- the near filter (`near_k` 2 of `near_n` 3) changes the scan's near flags before every other part;
+- the grid answers `blind_known` (which image-bottom obstacles the map explains) before it takes the frame;
+- the behaviour plans on the grid; the collision monitor takes the request, the scan, the grid's obstacle
+  points and `blind_known`;
+- the "velocity smoother" is the resume gate, and with `resume_margin` 0.10 it runs the collision monitor
+  again with a wider margin, on the same scan and points.
+
+So here these parts stay one element: splitting them in this repo would rewrite `step`'s ordering outside
+navette-core, and the elements would no longer be the core that Navette's golden tests check.
+
+If we want to control each part as an element of its own (its rate, its latency, its queue, a debug tap on
+its output, a behaviour swapped in a pipeline), the split belongs in navette-core: `step` cut into modules
+with explicit inputs and outputs, so that each element stays a thin wrapper and the golden tests cover
+every module. A possible cut, to propose to Navette:
+
+| Module | In | Out | Would become |
+|---|---|---|---|
+| near filter | scan, pose | scan (filtered near flags) | a scan-to-scan element |
+| map | scan, pose, motion | grid updates; per frame: obstacle points near the robot, `blind_known` | the grid's owner, the context for the next two |
+| behaviour (explore, forward, teleop, goto) | grid, scan, pose, v_prev | (v_req, w_req, state) | swappable elements: one per behaviour, a joystick a source |
+| safety | (v_req, w_req), scan, obstacle points, `blind_known` | (v, w), blind_stop | one collision monitor for every behaviour, as Nav2's |
+| resume gate | v_req, v_ok, a wider-margin check | v | inside safety, or after it if the margin check is passed along |
+
+The cost: the per-frame context (obstacle points, `blind_known`, near flags) travels in buffers between
+elements, and the map stays one owner. Worth it when a second behaviour source appears (a "go to", a
+person to follow) or when the parts need different rates (planning slower than safety).
+
 ## Safety
 
 From Navette: nothing moves the robot (base or head) without an explicit go from a human; never weaken the
