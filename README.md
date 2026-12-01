@@ -48,8 +48,9 @@ yaw, antennas), `application/x-reachy-joints` (9 f64: body yaw, stewart
 angular rate xyz rad/s, temperature °C) and `application/x-reachy-imu-orientation`
 (the same 7, then the quaternion w, x, y, z), little-endian.
 
-Depends on local `optional-python` branches of `reachy_mini_rust_kinematics`
-and `reachy_mini_motor_controller`, which make pyo3 optional.
+Depends on the `optional-python` branches of `reachy_mini_rust_kinematics`
+and `reachy-mini-motor-controller` (git dependencies, pinned by
+`Cargo.lock`), which make pyo3 optional.
 `data/kinematics_data.json` is a copy of reachy_mini's asset.
 
 ## Build and test
@@ -63,7 +64,7 @@ docker build --target cross -t reachy-mini-gst:cross docker/
 
 run() {  # run <image> <target-subdir> <cmd...>
   docker run --rm --user "$(id -u):$(id -g)" \
-    -v "$(realpath ..):$(realpath ..):ro" -v "$PWD/target-docker:/build" \
+    -v "$PWD:$PWD" -v "$PWD/target-docker:/build" \
     -v "$HOME/.cache/huggingface/hub:/hf:ro" -e HF_HUB_CACHE=/hf \
     -e CARGO_HOME=/build/cargo -e CARGO_TARGET_DIR="/build/$2" -w "$PWD" "$1" "${@:3}"
 }

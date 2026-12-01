@@ -17,10 +17,10 @@ gst-analytics = { package = "gstreamer-analytics", version = "0.25", features = 
 nalgebra = "0.32"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# Local `optional-python` branches: both crates gate pyo3 behind a default
-# feature, and two pyo3 versions can't share one build.
-reachy_mini_rust_kinematics = { path = "../reachy_mini_rust_kinematics/reachy_mini_rust_kinematics_optional_python", default-features = false }
-reachy-mini-motor-controller = { path = "../reachy_mini_motor_controller/reachy_mini_motor_controller_optional_python", default-features = false }
+# The `optional-python` branches: both crates gate pyo3 behind a default
+# feature, and two pyo3 versions can't share one build. Pinned by Cargo.lock.
+reachy_mini_rust_kinematics = { git = "https://github.com/pollen-robotics/reachy_mini_rust_kinematics", branch = "optional-python", default-features = false }
+reachy-mini-motor-controller = { git = "https://github.com/pollen-robotics/reachy-mini-motor-controller", branch = "optional-python", default-features = false }
 
 [dev-dependencies]
 gst-check = { package = "gstreamer-check", version = "0.25", features = ["v1_18"] }
