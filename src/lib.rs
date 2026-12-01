@@ -11,6 +11,7 @@ mod camera;
 mod kinematics;
 pub mod mockbus;
 mod motorbus;
+pub mod navette;
 mod navscan;
 pub mod pose;
 mod reachydoasrc;
@@ -50,11 +51,28 @@ pub const DOA_LEN: usize = 2;
 /// roll, pitch, yaw (rad): 6 f64 LE.
 pub const SPEECH_OFFSETS_CAPS: &str = "application/x-reachy-speech-offsets";
 pub const SPEECH_OFFSETS_LEN: usize = 6;
-/// Navette's scan, one row per bearing sector (`sectors` in the caps):
-/// bearing (deg, 0 forward, positive left), seen (1 or 0), obstacle (m, inf
-/// if none), near (1 or 0), floor (m), closest (m): f64 LE.
+// Navette (pollen-robotics/Navette): docs/NAVETTE.md. Frames: x forward,
+// y left, theta counter-clockwise; metres, seconds, radians.
+/// Navette's scan: the camera height (m), then one row per bearing sector
+/// (`sectors` in the caps): bearing (deg, 0 forward, positive left), seen
+/// (1 or 0), obstacle (m, inf if none), near (1 or 0), floor (m), closest
+/// (m): f64 LE.
 pub const NAVETTE_SCAN_CAPS: &str = "application/x-navette-scan";
 pub const NAVETTE_SCAN_FIELDS: usize = 6;
+/// The base's odometry: pose x, y (m), theta (rad) in the odometry's fixed
+/// frame, then the measured speed v (m/s), yaw rate w (rad/s) and forward
+/// acceleration a (m/s²): 6 f64 LE.
+pub const NAVETTE_ODOMETRY_CAPS: &str = "application/x-navette-odometry";
+pub const NAVETTE_ODOMETRY_LEN: usize = 6;
+/// One navigation step's output: v (m/s), w (rad/s) to send, after the
+/// collision monitor; v_req, w_req the behaviour asked for; the behaviour's
+/// state (navette_core::controller::State as its index); finished (1 or 0);
+/// blind_stop (1 or 0): 7 f64 LE.
+pub const NAVETTE_COMMAND_CAPS: &str = "application/x-navette-command";
+pub const NAVETTE_COMMAND_LEN: usize = 7;
+/// What the base drives: v (m/s), w (rad/s): 2 f64 LE.
+pub const NAVETTE_BASE_CAPS: &str = "application/x-navette-base";
+pub const NAVETTE_BASE_LEN: usize = 2;
 
 pub(crate) fn to_bytes(values: &[f64]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()

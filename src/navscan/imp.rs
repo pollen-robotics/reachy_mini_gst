@@ -20,9 +20,10 @@ use gst::glib;
 use gst::prelude::*;
 use gst::subclass::prelude::*;
 use navette_core::geometry::{Vec3, up_from_pitch};
-use navette_core::scan::{FreeSpace, Scan, ScanParams, drive_mask, seg_probs};
+use navette_core::scan::{FreeSpace, ScanParams, drive_mask, seg_probs};
 
-use crate::{NAVETTE_SCAN_CAPS, to_bytes};
+use crate::NAVETTE_SCAN_CAPS;
+use crate::navette::scan_to_bytes;
 
 static CAT: LazyLock<gst::DebugCategory> = LazyLock::new(|| {
     gst::DebugCategory::new(
@@ -86,24 +87,6 @@ fn load_rays(path: &str, px: usize) -> Result<(Vec<Vec3>, Vec<Vec3>), String> {
     let rays: Vec<Vec3> = values.as_chunks::<3>().0.to_vec();
     let (rays, rays_low) = rays.split_at(px);
     Ok((rays.to_vec(), rays_low.to_vec()))
-}
-
-/// One row of NAVETTE_SCAN_FIELDS per sector.
-fn scan_bytes(scan: &Scan) -> Vec<u8> {
-    let flag = |b: bool| if b { 1.0 } else { 0.0 };
-    let values: Vec<f64> = (0..scan.len())
-        .flat_map(|k| {
-            [
-                scan.bearing_deg[k],
-                flag(scan.seen[k]),
-                scan.obstacle[k],
-                flag(scan.near[k]),
-                scan.floor[k],
-                scan.closest[k],
-            ]
-        })
-        .collect();
-    to_bytes(&values)
 }
 
 impl NavScan {
@@ -184,7 +167,7 @@ impl NavScan {
             })?;
         drop(map);
 
-        let mut out = gst::Buffer::from_mut_slice(scan_bytes(&scan));
+        let mut out = gst::Buffer::from_mut_slice(scan_to_bytes(settings.camera_height, &scan));
         {
             let out = out.get_mut().unwrap();
             out.set_pts(buffer.pts());

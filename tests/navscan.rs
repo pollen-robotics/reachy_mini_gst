@@ -4,6 +4,7 @@
 //! as Navette's runtime calls it, for the same mask, rays, 'up' and height.
 
 use gst::prelude::*;
+use gstreachymini::navette::scan_from_bytes;
 use navette_core::geometry::up_from_pitch;
 use navette_core::scan::{FreeSpace, ScanParams, drive_mask, seg_probs};
 
@@ -91,43 +92,20 @@ fn scan_is_navette_cores() {
     );
 
     let map = out.map_readable().unwrap();
-    let got: Vec<f64> = map
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .map(|c| f64::from_le_bytes(*c))
-        .collect();
+    let (camera_height, got) = scan_from_bytes(&map).expect("a scan");
     let (p_floor, p_under) = seg_probs(&z, H * W);
     let mask = drive_mask(&p_floor, p_under.as_deref(), 0.7, Some(0.5));
     let mut fs = FreeSpace::new(rays, low, (H, W), ScanParams::default()).unwrap();
     let want = fs.scan(&mask, &up_from_pitch(15.0), 0.27).unwrap();
-    assert_eq!(got.len(), want.len() * 6);
-    let rows: Vec<&[f64]> = got.chunks(6).collect();
-    for (k, row) in rows.iter().enumerate() {
-        let flag = |b: bool| if b { 1.0 } else { 0.0 };
-        let expect = [
-            want.bearing_deg[k],
-            flag(want.seen[k]),
-            want.obstacle[k],
-            flag(want.near[k]),
-            want.floor[k],
-            want.closest[k],
-        ];
-        for (a, b) in row.iter().zip(expect) {
-            assert!(
-                a == &b || (a.is_nan() && b.is_nan()),
-                "sector {k}: {row:?} vs {expect:?}"
-            );
-        }
-    }
+    assert_eq!((camera_height, &got), (0.27, &want));
     // The wall is seen ahead, at a finite distance within range.
-    let ahead = rows
-        .iter()
-        .find(|r| r[0].abs() <= 1.0 && r[1] == 1.0)
+    let ahead = (0..got.len())
+        .find(|&k| got.bearing_deg[k].abs() <= 1.0 && got.seen[k])
         .expect("a seen sector ahead");
     assert!(
-        ahead[2].is_finite() && ahead[2] < 2.5,
-        "obstacle ahead: {ahead:?}"
+        got.obstacle[ahead] < 2.5,
+        "obstacle ahead: {}",
+        got.obstacle[ahead]
     );
     std::fs::remove_file(path).unwrap();
 }
