@@ -11,6 +11,7 @@ mod camera;
 mod kinematics;
 pub mod mockbus;
 mod motorbus;
+mod navcontrol;
 pub mod navette;
 mod navigator;
 mod navscan;
@@ -100,6 +101,7 @@ fn plugin_init(plugin: &gst::Plugin) -> Result<(), glib::BoolError> {
     yunettensordec::register(plugin)?;
     navscan::register(plugin)?;
     navigator::register(plugin)?;
+    navcontrol::register(plugin)?;
     reachyfacetrack::register(plugin)
 }
 

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The daemon's control tick on the pipeline clock, shared by the elements
-//! that push head targets on their own schedule (reachymix, reachyfacetrack).
+//! that push on their own schedule: head targets (reachymix,
+//! reachyfacetrack), base commands (navcontrol).
 //!
 //! The src pad runs a task that waits for each period on the pipeline clock
 //! and pushes what the element computes for that time. Like the daemon's
@@ -26,6 +27,10 @@ static CAT: LazyLock<gst::DebugCategory> = LazyLock::new(|| {
 pub enum Tick {
     Push(Vec<f64>),
     Skip,
+    /// Nothing for this tick, said downstream with a GAP event: a sink after a
+    /// stream that is silent on purpose (navcontrol before START) can still
+    /// preroll, instead of holding the pipeline out of PLAYING.
+    Gap,
     /// End the stream.
     Eos,
     /// The element posted an error: stop ticking.
@@ -53,13 +58,22 @@ impl State {
 
 pub struct Ticker {
     period: gst::ClockTime,
+    /// The media type of the pushed buffers (f64 LE values).
+    caps: &'static str,
     state: Mutex<State>,
 }
 
 impl Ticker {
+    /// Head targets (TARGET_CAPS) every `period`.
     pub fn new(period: gst::ClockTime) -> Self {
+        Self::with_caps(period, TARGET_CAPS)
+    }
+
+    /// `caps` buffers every `period`.
+    pub fn with_caps(period: gst::ClockTime, caps: &'static str) -> Self {
         Self {
             period,
+            caps,
             state: Mutex::new(State::fresh()),
         }
     }
@@ -122,10 +136,10 @@ impl Ticker {
             state.started = true;
             drop(state);
             // create_stream_id wants at most one sink pad: name the stream ourselves.
-            let stream_id = format!("{}/targets", element.path_string());
+            let stream_id = format!("{}/ticks", element.path_string());
             pad.push_event(gst::event::StreamStart::new(&stream_id));
             pad.push_event(gst::event::Caps::new(&gst::Caps::new_empty_simple(
-                TARGET_CAPS,
+                self.caps,
             )));
             let segment = gst::FormattedSegment::<gst::ClockTime>::new();
             pad.push_event(gst::event::Segment::new(&segment));
@@ -158,6 +172,9 @@ impl Ticker {
                 }
             }
             Tick::Skip => (),
+            Tick::Gap => {
+                pad.push_event(gst::event::Gap::builder(now).duration(self.period).build());
+            }
             Tick::Eos => {
                 gst::debug!(CAT, obj = pad, "Ending the control stream");
                 pad.push_event(gst::event::Eos::new());
