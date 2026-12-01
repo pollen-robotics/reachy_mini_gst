@@ -11,6 +11,7 @@ mod camera;
 mod kinematics;
 pub mod mockbus;
 mod motorbus;
+mod navscan;
 pub mod pose;
 mod reachydoasrc;
 mod reachyfacetrack;
@@ -49,6 +50,11 @@ pub const DOA_LEN: usize = 2;
 /// roll, pitch, yaw (rad): 6 f64 LE.
 pub const SPEECH_OFFSETS_CAPS: &str = "application/x-reachy-speech-offsets";
 pub const SPEECH_OFFSETS_LEN: usize = 6;
+/// Navette's scan, one row per bearing sector (`sectors` in the caps):
+/// bearing (deg, 0 forward, positive left), seen (1 or 0), obstacle (m, inf
+/// if none), near (1 or 0), floor (m), closest (m): f64 LE.
+pub const NAVETTE_SCAN_CAPS: &str = "application/x-navette-scan";
+pub const NAVETTE_SCAN_FIELDS: usize = 6;
 
 pub(crate) fn to_bytes(values: &[f64]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
@@ -73,6 +79,7 @@ fn plugin_init(plugin: &gst::Plugin) -> Result<(), glib::BoolError> {
     reachywobble::register(plugin)?;
     reachymadgwick::register(plugin)?;
     yunettensordec::register(plugin)?;
+    navscan::register(plugin)?;
     reachyfacetrack::register(plugin)
 }
 

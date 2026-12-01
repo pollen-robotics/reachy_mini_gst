@@ -21,6 +21,8 @@ serde_json = "1"
 # feature, and two pyo3 versions can't share one build. Pinned by Cargo.lock.
 reachy_mini_rust_kinematics = { git = "https://github.com/pollen-robotics/reachy_mini_rust_kinematics", branch = "optional-python", default-features = false }
 reachy-mini-motor-controller = { git = "https://github.com/pollen-robotics/reachy-mini-motor-controller", branch = "optional-python", default-features = false }
+# Navette's core (floor mask -> scan -> command), pure Rust.
+navette-core = { git = "https://github.com/pollen-robotics/Navette" }
 
 [dev-dependencies]
 gst-check = { package = "gstreamer-check", version = "0.25", features = ["v1_18"] }
