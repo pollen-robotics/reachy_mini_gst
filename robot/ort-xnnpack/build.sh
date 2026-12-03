@@ -68,5 +68,5 @@ grep -c XnnpackExecutionProvider $OUT/libonnxruntime.so."$VER"
 if [ -n "${HF_REPO:-}" ]; then
   python3 -m venv /hf && /hf/bin/pip install -q huggingface_hub
   /hf/bin/hf upload "$HF_REPO" $OUT "onnxruntime-$VER-xnnpack-aarch64-armv8" \
-    --repo-type model --private --commit-message "ONNX Runtime $VER + XNNPACK, aarch64 ARMv8.0, trixie"
+    --repo-type model --commit-message "ONNX Runtime $VER + XNNPACK, aarch64 ARMv8.0, trixie"
 fi
